@@ -199,11 +199,11 @@ function round() {
     const p = document.createElementNS(SVG_NS, 'path');
     p.setAttribute('d', st.d);
     p.setAttribute('stroke', '#c9bda8');
-    p.setAttribute('stroke-width', (st.w || 3) * 0.85);
+    p.setAttribute('stroke-width', String((st.w || 3) * 0.85)); // setAttribute 的值一律转文本,这里只是把这件事写明白
     p.setAttribute('fill', 'none');
     p.setAttribute('stroke-linecap', 'round');
     p.setAttribute('stroke-linejoin', 'round');
-    p.style.opacity = 0.55;
+    p.style.opacity = '0.55'; // CSSOM 的 setter 收字符串;数值写法今天也走同一条转换
     layerGuide.appendChild(p);
     guidePaths.push(p);
   });
@@ -301,7 +301,7 @@ async function submit() {
       p.setAttribute('stroke-linecap', 'round');
       p.setAttribute('stroke-linejoin', 'round');
     }
-    p.style.opacity = 0;
+    p.style.opacity = '0';
     (st.glow ? layerGuide : layerInk).appendChild(p); // 暖光垫底,墨线在上
     anims.push(grow(p, st.t || 500, st.fill || st.glow, st.delay != null ? st.delay : i * 110));
   });
@@ -389,6 +389,7 @@ function grow(p, t, isFill, delay) {
 // —— 台词队列:逐条手绘对话框,点按或按句长自动下一条;lock 互斥 + 心跳守护 ——
 function speakSeq(seq, i, done) {
   if (!active) return done && done();
+  if ((ctx.scene.activeWorld || 'main') !== 'main') return; // M-03:画羊台本只在沙漠里讲
   if (i >= seq.length) return done && done();
   const item = seq[i];
   const stay = Math.max(4600, ((item.en || '').length * 65) | 0); // 长句更久,点按可提前
@@ -411,6 +412,8 @@ function speakSeq(seq, i, done) {
   });
   clearTimeout(wd);
   wd = setTimeout(function () {
+    // M-03:离开沙漠时 cancelWorld 关掉对话框,`dialogOpen() === false` 不等于"这句说完了"
+    if ((ctx.scene.activeWorld || 'main') !== 'main') return;
     if (!ctx.ui.dialogOpen || !ctx.ui.dialogOpen()) finish();
   }, stay + 2600);
 }

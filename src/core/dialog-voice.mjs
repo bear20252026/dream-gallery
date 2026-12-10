@@ -71,7 +71,22 @@ export function speakDecision(text, voiceOff) {
   return { speak: true, reason: 'ok' };
 }
 
-let cur = null; // 当前台词朗读(替换语义:新行顶旧行)
+/**
+ * 一行台词的朗读实例 + 挂在它身上的三个私有键。
+ * 为什么"挂在元素上"而不是收进模块变量(与 `housecolor` 的 `apply._t` 处理方式相反):
+ * **每说一行就 `new Audio()` 一个实例**,而行切换是异步的 —— 旧行的 `play()` reject、旧守卫、
+ * 旧回调都会晚到,状态必须跟着**那一个** audio 走才能识别"cur 已被替换"(全文件靠 `cur !== audio`
+ * 这一判据防串音)。所以键属于实例,不属于模块。
+ * 与 `src/scene/media/video-wall.js` 的 `TaggedVideo`、本文件的 `VoiceButton` 同一形。
+ * @typedef {HTMLAudioElement & {
+ *   _statText?: string,
+ *   _statVoice?: string,
+ *   _started?: boolean,
+  _fellBack?: boolean,
+ * }} SpeakingAudio
+ */
+/** @type {SpeakingAudio|null} 当前台词朗读(替换语义:新行顶旧行) */
+let cur = null;
 const warmed = new Set(); // 本会话已预取过的台词 URL(防重复 load)
 
 // ============ 播放追踪(2026-09-26 主人令:「播放过/播放错误/播放条数全部记录」) ============
@@ -84,7 +99,9 @@ function stat(ev, text, voice, extra) {
     if (!statTimer) {
       statTimer = setTimeout(flushStats, 10000);
     }
-  } catch (e) {}
+  } catch (e) {
+    console.warn('[dialog-voice] 统计入队异常(不扰播放,但这条取证就丢了)', e);
+  }
 }
 function flushStats() {
   statTimer = null;
@@ -97,9 +114,10 @@ function flushStats() {
       body: JSON.stringify({ events }),
       keepalive: true,
     }).catch(() => {});
-  } catch (e) {}
+  } catch (e) {
+    console.warn('[dialog-voice] 统计上报组装异常(埋点通道,不影响语音)', e);
+  }
 }
-
 
 export function stopSpeaking() {
   if (cur) {
@@ -107,7 +125,9 @@ export function stopSpeaking() {
       // 掐断统计(2026-09-26):正在播的行被顶 = 主人只听到半句(直接量化「放太快」)
       if (!cur.paused && cur._statText) stat('cut', cur._statText, cur._statVoice);
       cur.pause();
-    } catch (e) {}
+    } catch (e) {
+      console.warn('[dialog-voice] 顶断旧行时 pause() 异常(不拦断,置空照做)', e);
+    }
     cur = null; // 置空:被顶掉的旧行其 AbortError 不再触发重试(重试仅限"未替换"场景)
   }
 }
@@ -124,7 +144,7 @@ export function speakLine(text, spk) {
   stat('speak', text, voice); // 发起朗读(主人要的「播放条数」)
   stopSpeaking();
   try {
-    const audio = new Audio();
+    const audio = /** @type {SpeakingAudio} */ (new Audio());
     audio._statText = String(text || '').slice(0, 24);
     audio._statVoice = voice;
     cur = audio;
@@ -133,17 +153,19 @@ export function speakLine(text, spk) {
     // 修复:①失败留痕(admin 错误追踪可见,不再是黑洞);②若 cur 未被替换(非正常换行)且是
     // AbortError,重试一次 —— 缓存命中后重试即秒开;③冷台词 404 回退经典通道(见 playFail)。
     const t0 = performance.now();
-    ttsUrl(text, voice).then((url) => {
-      if (cur !== audio) return; // 行已切换:废播,别让旧台词开口
-      audio.src = url;
-      audio.play().then(
-        () => {
-          audio._started = true; // 真实出声(加载提示/兜底语义依赖此标记)
-          stat('ok', text, voice, { ms: Math.round(performance.now() - t0) }); // 真实开播(「播放过」)
-        },
-        (e) => playFail(audio, url, text, voice, e),
-      );
-    }).catch(() => {});
+    ttsUrl(text, voice)
+      .then((url) => {
+        if (cur !== audio) return; // 行已切换:废播,别让旧台词开口
+        audio.src = url;
+        audio.play().then(
+          () => {
+            audio._started = true; // 真实出声(加载提示/兜底语义依赖此标记)
+            stat('ok', text, voice, { ms: Math.round(performance.now() - t0) }); // 真实开播(「播放过」)
+          },
+          (e) => playFail(audio, url, text, voice, e)
+        );
+      })
+      .catch(() => {});
   } catch (e) {
     cur = null;
   }
@@ -154,6 +176,13 @@ export function speakLine(text, spk) {
  *  AbortError(行切换竞态)且未被替换 → 120ms 后重试一次(缓存命中即秒开);
  *  NotSupportedError(.mp3 未煮 404 / 网络失败)→ 回退经典 /api/tts 触发合成,只回退一次
  *  (合成落盘后同一行下次走 /tts-audio 直接命中边缘缓存)。 */
+/**
+ * @param {SpeakingAudio} audio 失败的那一行朗读实例(私有键按 SpeakingAudio 说一次)
+ * @param {string} url
+ * @param {string} text
+ * @param {string} voice
+ * @param {{ name?: string }} [e] 播放失败的返回值:本函数只读它的 .name,所以类型也只说到这一层
+ */
 function playFail(audio, url, text, voice, e) {
   const name = (e && e.name) || 'unknown';
   stat('fail', text, voice, { err: name });
@@ -174,7 +203,7 @@ function playFail(audio, url, text, voice, e) {
         audio._started = true; // 回退通道出声同样算(加载提示熄灭/兜底按 duration 重置)
         stat('ok', text, voice); // 回退通道播响也算「真的响了」(audibleRate 口径一致)
       },
-      () => {},
+      () => {}
     );
   }
 }
@@ -182,10 +211,7 @@ function playFail(audio, url, text, voice, e) {
 /** 组经典 TTS 请求 URL(回退通道;截断与 lib/tts.js MAX_LEN 对齐) */
 function legacyTtsUrl(text, voice) {
   return (
-    '/api/tts?text=' +
-    encodeURIComponent(normTtsText(text)) +
-    '&voice=' +
-    encodeURIComponent(voice)
+    '/api/tts?text=' + encodeURIComponent(normTtsText(text)) + '&voice=' + encodeURIComponent(voice)
   );
 }
 
@@ -207,15 +233,38 @@ const KEY_VER = 'tts1';
 const R2_BASE = 'https://cdn.cloudbear.cloud';
 async function sha256hex(s) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
-  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 // ============ blob 内存常驻(2026-09-26 终验定案) ============
 // 终验实锤:预热 Audio load 在拥塞下不可靠(浏览器可节流/逐出,HTTP 缓存复用不保证),
 // 且台词小包与模型大资产共用 cdn.cloudbear.cloud 连接池,h2 挤兑下 16KB 爬 15.9s。
 // 解法:闸门死时间里 fetch(CORS 全放行)拉成 blob → objectURL 内存常驻,
 // 播放期零网络、零缓存博弈;拥塞窗口付一次钱(后台 idle),之后永远秒开。
-const blobUrls = new Map(); // <20hex键> -> blob: URL
+const blobUrls = new Map(); // <20hex键> -> blob: URL(Map 迭代序=插入序,用作 LRU 依据)
+// blob 内存上限(2026-11-11 审计 C2):原先无上限、无 revoke,长 session 只增不减。
+// 400 条 × 平均 ~30KB ≈ 12MB 量级,足够覆盖整段剧情的常驻;超限淘汰最旧并 revokeObjectURL。
+// ⚠️ 被淘汰的键若正在播放,Audio 已持有 blob 数据不受影响;下次播放走 R2/流式兜底。
+const BLOB_MAX = 400;
+function blobSet(key, url) {
+  if (blobUrls.has(key)) blobUrls.delete(key); // 刷新 LRU 位置
+  blobUrls.set(key, url);
+  while (blobUrls.size > BLOB_MAX) {
+    const oldest = blobUrls.keys().next().value;
+    const oldUrl = blobUrls.get(oldest);
+    blobUrls.delete(oldest);
+    try {
+      URL.revokeObjectURL(oldUrl);
+    } catch (e) {
+      /* 环境无 revoke(测试)静默 */
+    }
+  }
+}
 const AUDIO_CACHE = 'tts-audio-v1'; // Cache Storage bucket for line audio (bump the suffix to drop old files)
+// Cache Storage 条目上限(2026-11-11 审计 C2):原先只进不出,跨会话无限膨胀。
+// 台词小包总量可控,800 条足够全站台词富余;超出按写入序淘汰最旧(异步,不阻塞播放)。
+const CACHE_MAX = 800;
 async function cacheMatch(url) {
   try {
     if (typeof caches === 'undefined') return null;
@@ -230,33 +279,51 @@ function cachePut(url, response) {
     if (typeof caches === 'undefined') return;
     caches
       .open(AUDIO_CACHE)
-      .then((c) => c.put(url, response))
+      .then(async (c) => {
+        await c.put(url, response);
+        const keys = await c.keys();
+        if (keys.length > CACHE_MAX) {
+          for (const k of keys.slice(0, keys.length - CACHE_MAX)) await c.delete(k);
+        }
+      })
       .catch(() => {});
   } catch (e) {
     /* storage full or blocked: the in-memory blob still works */
   }
 }
+// 在途去重(2026-11-11 审计 C2):同一键的并发预热原先各发一次 fetch;现共享一个 Promise。
+const blobInflight = new Map(); // <20hex键> -> Promise<boolean>
 /** 按 20hex 键拉取并驻留内存;失败返回 false(播放期自然走流式路径) */
 export async function warmBlobByKey(key) {
   if (!/^[0-9a-f]{20}$/.test(String(key || ''))) return false;
-  if (blobUrls.has(key)) return true;
-  const url = R2_BASE + '/tts-audio/' + key + '.mp3';
-  try {
-    // 2026-10-04: Cache Storage keeps the line on the player's device between visits, so a returning
-    // player loads nothing from the network and every line opens at once. Any cache failure falls back to the network.
-    let r = await cacheMatch(url);
-    if (!r) {
-      r = await fetch(url, { mode: 'cors' });
-      if (!r.ok) return false;
-      cachePut(url, r.clone());
-    }
-    const blob = await r.blob();
-    if (!blob.size) return false;
-    blobUrls.set(key, URL.createObjectURL(blob));
+  if (blobUrls.has(key)) {
+    blobSet(key, blobUrls.get(key)); // 命中也刷新 LRU
     return true;
-  } catch (e) {
-    return false; // CORS/网络失败静默
   }
+  if (blobInflight.has(key)) return blobInflight.get(key);
+  const p = (async () => {
+    const url = R2_BASE + '/tts-audio/' + key + '.mp3';
+    try {
+      // 2026-10-04: Cache Storage keeps the line on the player's device between visits, so a returning
+      // player loads nothing from the network and every line opens at once. Any cache failure falls back to the network.
+      let r = await cacheMatch(url);
+      if (!r) {
+        r = await fetch(url, { mode: 'cors' });
+        if (!r.ok) return false;
+        cachePut(url, r.clone());
+      }
+      const blob = await r.blob();
+      if (!blob.size) return false;
+      blobSet(key, URL.createObjectURL(blob));
+      return true;
+    } catch (e) {
+      return false; // CORS/网络失败静默
+    } finally {
+      blobInflight.delete(key);
+    }
+  })();
+  blobInflight.set(key, p);
+  return p;
 }
 /** 按文本+音色预热(blob 键 = 缓存键,与 ttsUrl 同一哈希) */
 export async function warmBlob(text, voice) {
@@ -277,7 +344,9 @@ export async function ttsUrl(text, voice) {
       if (b) return b;
       return R2_BASE + '/tts-audio/' + key + '.mp3';
     }
-  } catch (e) { /* 落回经典 URL */ }
+  } catch (e) {
+    /* 落回经典 URL */
+  }
   return legacyTtsUrl(text, voice);
 }
 
@@ -304,7 +373,9 @@ export function prefetchLine(text, spk) {
           a.load();
         })
         .catch(() => {});
-    } catch (e) { /* 无 Audio 环境(测试/异常)静默 */ }
+    } catch (e) {
+      /* 无 Audio 环境(测试/异常)静默 */
+    }
   });
   return d;
 }
@@ -333,7 +404,8 @@ export function isVoiceOff() {
 export function toggleVoiceOff() {
   const next = !isVoiceOff();
   try {
-    if (next) sessionStorage.setItem(OFF_KEY, String(Date.now())); // 存时间戳供 24h 过期
+    if (next)
+      sessionStorage.setItem(OFF_KEY, String(Date.now())); // 存时间戳供 24h 过期
     else sessionStorage.removeItem(OFF_KEY);
   } catch (e) {
     // 隐私模式/配额下 setItem 真会抛:无兜底会"按了静音只静一句"(读回 false 又出声)
@@ -374,13 +446,17 @@ export function onVoiceStart(cb) {
     }
     return;
   }
-  a.addEventListener('playing', () => {
-    try {
-      cb();
-    } catch (e) {
-      console.warn('[dialog-voice] 播放回调异常', e);
-    }
-  }, { once: true });
+  a.addEventListener(
+    'playing',
+    () => {
+      try {
+        cb();
+      } catch (e) {
+        console.warn('[dialog-voice] 播放回调异常', e);
+      }
+    },
+    { once: true }
+  );
 }
 
 /** 台词语音结束回调(一次性);never 情形(无语音在播)立即执行。
@@ -411,21 +487,37 @@ export function onVoiceEnd(cb) {
   let guard = setTimeout(() => {
     if (cur === a) fin(); // 已被新行替换/已停止 → 新生命周期接管,旧守卫静默退出
   }, 30000);
-  a.addEventListener('playing', () => {
-    a._started = true;
-    if (done) return;
-    clearTimeout(guard);
-    const d = Number.isFinite(a.duration) ? a.duration : 60;
-    guard = setTimeout(() => {
-      if (cur === a) fin(); // 防挂死:正常由 ended 先行;网络中断 stall 到底也放行
-    }, d * 1000 + 20000);
-  }, { once: true });
+  a.addEventListener(
+    'playing',
+    () => {
+      a._started = true;
+      if (done) return;
+      clearTimeout(guard);
+      const d = Number.isFinite(a.duration) ? a.duration : 60;
+      guard = setTimeout(
+        () => {
+          if (cur === a) fin(); // 防挂死:正常由 ended 先行;网络中断 stall 到底也放行
+        },
+        d * 1000 + 20000
+      );
+    },
+    { once: true }
+  );
 }
+
+/**
+ * 静音钮元素本体 + 记在它身上的换字监听句柄。
+ * 句柄**挂在元素上**是有意的:`disposeMuteBtn` 只拿到那个对话框,要靠元素自己找回上一轮那份
+ * 监听才摘得掉(与 `src/scene/media/video-wall.js` 的 `TaggedVideo` 同一形)。
+ * 声明在这儿的理由不是"好看":不写,四个读数点里 `b._langHandler` 就各判一条 TS2339,
+ * 而下一个人会以为"字段不存在 = 这行代码写错了"。
+ * @typedef {HTMLButtonElement & { _langHandler?: ((e: Event) => void) | null }} VoiceButton
+ */
 
 /** 对话框挂静音钮(gameshell-dialog attach 时调用;防重复安装) */
 export function installMuteBtn(dialogEl) {
   if (!dialogEl || dialogEl.querySelector('.gs-voice')) return;
-  const b = document.createElement('button');
+  const b = /** @type {VoiceButton} */ (document.createElement('button'));
   b.className = 'gs-voice';
   b.type = 'button';
   b.setAttribute('aria-label', tt({ en: 'Voice on / off', zh: '台词朗读开关' }));
@@ -463,9 +555,10 @@ export function installMuteBtn(dialogEl) {
  */
 export function disposeMuteBtn(dialogEl) {
   if (!dialogEl || !dialogEl.querySelector) return false;
-  const b = dialogEl.querySelector('.gs-voice');
+  const b = /** @type {VoiceButton|null} */ (dialogEl.querySelector('.gs-voice'));
   if (!b) return false;
-  if (b._langHandler && typeof window !== 'undefined') window.removeEventListener('script:lang', b._langHandler);
+  if (b._langHandler && typeof window !== 'undefined')
+    window.removeEventListener('script:lang', b._langHandler);
   b._langHandler = null;
   b.onclick = null;
   b.remove();

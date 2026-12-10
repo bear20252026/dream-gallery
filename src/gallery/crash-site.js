@@ -13,6 +13,7 @@ import { STORY, tt, whoSpk } from '../shared/story-text.mjs';
 import { replyChoices } from '../shared/dialog-replies.mjs';
 import { shiftDayTo } from '../scene/time-shift.js';
 import { DAY_HOURS } from '../shared/dayphase-logic.mjs';
+import { errText } from '../shared/err-text.mjs';
 
 const bag = hotBegin('crash-site');
 const { s } = ctx;
@@ -21,7 +22,7 @@ const getH = (x, z) => ctx.media.desert.getH(x, z);
 // ===================== 选址(2026-09-07 地形探针实测) =====================
 // 石门南侧洼地,16×14m 内高差仅 0.73m,缓坡可达;残骸机头朝北(朝画廊方向滑停)。
 const WRECK = { x: -9, z: 76, yaw: -0.35 }; // yaw: 机头大致朝北偏东
-const SPAWN_DIR = { x: -3.5, z: 70.5 }; // 出生点(与 player.js SPAWN 常量一致;残骸碰撞盒外)
+const SPAWN_DIR = { x: 10, z: 70 }; // 出生点(与 player.js SPAWN 常量一致;2026-11-16 移出锦鲤包络)
 // 2026-09-25 主人报「小王子卡在飞机里」:王子 3.2m 高,原站位距机身轴线仅 1.37m,
 // 机翼/尾翼包络直接罩住上半身 → 站位与初见位整体向西南挪出机翼包络(垂距 ≥3.1m),
 // 行走路线顺势拉长(2.6m→3.7m),跳步更有戏。
@@ -160,9 +161,16 @@ loader.load(
     // 世界坐标把脚底抬到轴心。不用几何包围盒——蒙皮网格的包围盒/首帧骨骼矩阵
     // 都不可靠(渲染前 boneMatrices 未更新),实测差 1.4~1.6m。
     m.updateWorldMatrix(true, true);
+    /**
+     * 首帧骨骼矩阵靠它把脚底抬到轴心(见上注:不用几何包围盒)。
+     * `@type` 而不是 `isBone` 判断:两者在这里等价(three 只把 isBone 放在 Bone.prototype 上),
+     * 但只有 instanceof 能让编译器认下来 —— 于是下面 `rootBone.matrixWorld` 那类读数不再要 cast。
+     * @type {THREE.Bone|null}
+     */
     let rootBone = null;
     m.traverse((o) => {
-      if (!rootBone && o.isBone && o.name === 'root') rootBone = o;
+      // instanceof 与 o.isBone 在这里等价(three 把 isBone 只放在 Bone.prototype 上),但只有前者能让 TS 认类型
+      if (!rootBone && o instanceof THREE.Bone && o.name === 'root') rootBone = o;
     });
     if (rootBone) {
       m.position.y -= rootBone.getWorldPosition(new THREE.Vector3()).y;
@@ -186,7 +194,7 @@ loader.load(
     wrap.position.set(DUNE.x, gh, DUNE.z); // bottom 贴地(min.y 在归一化后已近 0)
     wrap.name = 'littlePrince';
     wrap.traverse((o) => {
-      if (!o.isMesh) return;
+      if (!(o instanceof THREE.Mesh)) return;
       o.frustumCulled = false; // 无骨骼动画的静态人偶,防误剔除
       // Layer_1 = 模型自带的金色星星装饰层(0.8m 时是点缀,3.2m 后挡脸)——移除
       const mats = Array.isArray(o.material) ? o.material : [o.material];
@@ -203,7 +211,7 @@ loader.load(
     };
   },
   undefined,
-  (e) => console.error('[crash-site] 王子模型加载失败:', e.message)
+  (e) => console.error('[crash-site] 王子模型加载失败:', errText(e))
 );
 
 // ===================== 睁眼 + 王子走近叫醒 =====================

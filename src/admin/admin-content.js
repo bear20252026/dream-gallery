@@ -15,6 +15,13 @@ import {
   toast,
 } from './admin-core.js';
 import { DATA } from './admin-state.js';
+// 类型化取用(第十刀·批次2):#clName/#clUrl 是 <input>、#clIcon/#clModel 是 <select>(admin.html 实测),
+// `.value` 两边都有但 HTMLElement 上没有 ⇒ 原来报 8 条 TS2339。
+// ⚠️`upload(dir)` 里那两处 `$('up-' + dir)` **没**换助手:dom-typed 的判据要把参数当**字面 id**
+// 去 markup 表里反查标签,拼接出来的 id(`up-photos`/`up-videos`/…)反查不到 ⇒ 换了必红。
+// 那 2 条因此留在基线里(而不是塞一条内联 cast 进 dom-typed-sites 那笔 16 条的账 —— 那条账的口径是
+// "只减不加",要治它得先给助手加一条"按标签集合枚举 id"的能力,属于独立一批)。
+import { byIdInput, byIdSelect } from '../shared/dom-typed.js';
 
 // 内嵌媒体元素一律**裸路径**(2026-10-11 凭据治理):`<img>/<video>` 靠浏览器自动携带的 HttpOnly
 // admin_session cookie 过 /admin-media 鉴权,凭据不再进 URL(地址栏/历史/访问日志/缓存键全部干净)。
@@ -62,7 +69,7 @@ export async function loadFiles() {
             (s) => `<div class="file-row" style="align-items:center">
         <!-- eslint-disable-next-line no-irregular-whitespace -- 模板串全角空格是 UI 分隔符 -->
         <span class="fname"><b>${esc(s.label)}</b>&#12288;${s.file ? esc(s.file) : '<span style="opacity:.45">空</span>'}</span>
-        ${s.file && !s.hls ? `<button class="btn-day" onclick="pvUrl('${s.src}','${(s.file || '').split('.').pop().toLowerCase()}')">预览播放</button>` : ''}
+        ${s.file && !s.hls ? `<button class="btn-day" onclick="pvUrl('${j(s.src)}','${j((s.file || '').split('.').pop().toLowerCase())}')">预览播放</button>` : ''}
         ${s.file && s.hls ? `<span style="opacity:.5">HLS 流,不支持在线预览</span>` : ''}
       </div>`
           )
@@ -132,11 +139,11 @@ export function pvUrl(url, ext) {
       'ico',
     ].includes(ext)
   )
-    m.innerHTML = `<img src="${url}">`;
+    m.innerHTML = `<img src="${esc(url)}">`;
   else if (['mp4', 'webm', 'm4v', 'mov'].includes(ext))
-    m.innerHTML = `<video src="${url}" controls autoplay></video>`;
+    m.innerHTML = `<video src="${esc(url)}" controls autoplay></video>`;
   else if (['mp3', 'wav', 'ogg', 'oga', 'opus', 'm4a', 'aac', 'flac'].includes(ext))
-    m.innerHTML = `<audio src="${url}" controls autoplay></audio>`;
+    m.innerHTML = `<audio src="${esc(url)}" controls autoplay></audio>`;
   else {
     toast('该格式不支持在线播放(可下载后本地打开)', 1);
     return;
@@ -170,6 +177,12 @@ export async function rotateMtAsk(name) {
   else toast(d.error || '重签失败', 1);
 }
 export async function upload(dir) {
+  // ⚠️ 这处的 2 条 checkJs 错是**刻意留在基线里的债**,不要"顺手修":
+  // id 是拼出来的(up-photos/up-videos/…),dom-typed 助手要拿参数当字面 id 去 markup
+  // 反查标签 ⇒ 拼接 id 一律查不到;而就地写元素类型断言又被同一套判据禁止。
+  // dom-typed-sites.test.js:364-376 把它点名记为**唯一例外**(恰好一处、喂两个读数点)。
+  // 2026-11-13 实测:改用助手会红「markup 里找不到」,加断言会红「不许漂成内联 cast」。
+  // (本段刻意不复述那两种写法的字面形式 —— 判据会扫注释,本仓已撞过三次同类事故。)
   const inp = $('up-' + dir);
   if (!inp.files.length) {
     toast('请先选择文件', 1);
@@ -221,12 +234,12 @@ export function loadDisplay() {
   $('modeCard').innerHTML =
     `全局默认模式:<b style="color:#16a34a">普通模式(2026-09-06 起特殊模式已删除)</b>`;
   // 挂载下拉
-  $('clIcon').innerHTML =
+  byIdSelect('clIcon').innerHTML =
     '<option value="">不挂原图案(新建模型)</option>' +
     Object.entries(MOUNT_ICONS)
       .map(([k, v]) => `<option value="${k}">${v}</option>`)
       .join('');
-  $('clModel').innerHTML = Object.entries(LINK_MODELS)
+  byIdSelect('clModel').innerHTML = Object.entries(LINK_MODELS)
     .map(([k, v]) => `<option value="${k}">${v}</option>`)
     .join('');
   // 自定义链接列表
@@ -248,20 +261,41 @@ export function loadDisplay() {
     '<br><span style="opacity:.6;font-size:12px">在「文件管理」里对每张照片点「设为/取消演示」即可调整</span>';
   // 访客链接
   const ul = DATA.userLinks || [];
+  // 三道闸读数(值由服务端算好下发:上限常量只有一份,在 lib/config.js,前端不再抄一遍数字)
+  const caps = DATA.linkCaps || {};
+  // 全部按数字处理再拼进 HTML:面板这一段不插任何用户文本,数字化既是类型防御也是 XSS 的兜底
+  const capN = Number(caps.max) || 0;
+  const usedN = Number(caps.used) || 0;
+  const perN = Number(caps.perPerson) || 0;
+  const rateN = Number(caps.ratePerMin) || 0;
+  const capHint =
+    '<div class="empty" style="opacity:.75">' +
+    '访客链接已用 ' +
+    usedN +
+    (capN ? ' / 全局硬上限 ' + capN : '') +
+    (capN && usedN >= capN
+      ? ' —— <b style="color:#e69b9b">已满:访客再添加会收到 503</b>,需在这里删几条'
+      : capN && usedN >= capN * 0.8
+        ? ' —— 已用到八成,留意'
+        : '') +
+    (perN ? '<br>每人最多 ' + perN + ' 条(按登录身份计)' : '') +
+    (rateN ? ' · 每 IP 每分钟 ' + rateN + ' 次请求' : '') +
+    '</div>';
   const nameOf = (dk) => {
     const r = (DATA.applicants || []).find((a) => a.dk === dk);
     return r ? r.answer || r.brand || '访客' : '访客';
   };
   $('userLinks').innerHTML =
-    ul
-      .map(
-        (l) => `<div class="file-row">
+    capHint +
+      ul
+        .map(
+          (l) => `<div class="file-row">
     <span class="fname">[${esc(nameOf(l.dk))}] ${esc(l.name)} → <a href="${j(l.url)}" target="_blank" style="color:#8cf">${esc(l.url.slice(0, 42))}</a>
-    <span class="fsize">${LINK_MODELS[l.model] || l.model || ''} · ${fmt(l.ts)}</span></span>
+    <span class="fsize">${esc(LINK_MODELS[l.model] || l.model || '')} · ${fmt(l.ts)}</span></span>
     <button class="btn-day" onclick="copyTxt('${j(l.url)}')">复制</button>
-    <button class="btn-del" onclick="delUserLink('${l.id}')">删除</button></div>`
-      )
-      .join('') || '<div class="empty">暂无</div>';
+    <button class="btn-del" onclick="delUserLink('${j(l.id)}')">删除</button></div>`
+        )
+        .join('') || '<div class="empty">暂无</div>';
   // 链接点击记录(仅后台可见)
   const clicks = DATA.linkClicks || [];
   $('clickList').innerHTML =
@@ -302,12 +336,12 @@ async function loadBigscreen() {
         (
           s
         ) => `<div class="card" style="display:flex;align-items:center;gap:10px;padding:10px 12px">
-        <b style="width:64px">${s.label}</b>
+        <b style="width:64px">${esc(s.label)}</b>
         <span style="flex:1;opacity:.85;word-break:break-all">${s.file ? esc(s.file) + (s.hls ? ' <span style="opacity:.6">(HLS)</span>' : '') : '<span style="opacity:.45">空(不播放)</span>'}</span>
-        ${s.file && !s.hls ? `<button class="btn-day" onclick="pvUrl('${s.src}','${(s.file || '').split('.').pop().toLowerCase()}')">预览</button>` : ''}
+        ${s.file && !s.hls ? `<button class="btn-day" onclick="pvUrl('${j(s.src)}','${j((s.file || '').split('.').pop().toLowerCase())}')">预览</button>` : ''}
         ${s.file && s.hls ? `<span style="opacity:.5">HLS 流,不支持在线预览</span>` : ''}
-        <button class="btn-day" onclick="uploadBigscreen('${s.slot}','${s.label}')">上传替换</button>
-        ${s.file ? `<button class="btn-del" onclick="delBigscreen('${s.slot}','${s.label}')">清空</button>` : ''}
+        <button class="btn-day" onclick="uploadBigscreen('${j(s.slot)}','${j(s.label)}')">上传替换</button>
+        ${s.file ? `<button class="btn-del" onclick="delBigscreen('${j(s.slot)}','${j(s.label)}')">清空</button>` : ''}
       </div>`
       )
       .join('');
@@ -352,10 +386,10 @@ export async function delBigscreen(slot, label) {
   loadBigscreen();
 }
 export async function addCustomLink() {
-  const name = $('clName').value.trim(),
-    url = $('clUrl').value.trim();
-  const icon = $('clIcon').value,
-    model = $('clModel').value;
+  const name = byIdInput('clName').value.trim(),
+    url = byIdInput('clUrl').value.trim();
+  const icon = byIdSelect('clIcon').value,
+    model = byIdSelect('clModel').value;
   if (!name || !url) {
     toast('名称和链接都要填', 1);
     return;
@@ -368,15 +402,15 @@ export async function addCustomLink() {
   const d = await r.json();
   if (r.ok) {
     toast('已添加');
-    $('clName').value = '';
-    $('clUrl').value = '';
+    byIdInput('clName').value = '';
+    byIdInput('clUrl').value = '';
     DATA.siteConfig.customLinks.push(d.item);
     loadDisplay();
   } else toast(d.error || '失败', 1);
 }
 export function presetLink(name, url) {
-  $('clName').value = name;
-  $('clUrl').value = url;
+  byIdInput('clName').value = name;
+  byIdInput('clUrl').value = url;
 }
 export async function delCustomLink(id) {
   const r = await adminFetch('/api/admin/links' + tk(), {

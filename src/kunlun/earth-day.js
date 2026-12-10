@@ -10,9 +10,12 @@ import { ctx } from '../ctx.js';
 import { tt, whoSpk } from '../shared/story-text.mjs';
 import { SCENE10, EARTH_UI } from '../shared/story-text.mjs';
 import { spawnFloatArrow, tickArrow, removeFloatArrow } from '../scene/guide-arrow.js';
+import { createBeaconKeeper, pulseBeacon } from '../shared/beacon-manager.js';
 import { shiftDayTo } from '../scene/time-shift.js';
 import { createGLTFLoader } from '../scene/gltf-loader.js';
 import { earthDue, EARTH_STOPS, EARTH_DONE } from '../shared/earth-day-logic.mjs';
+import { errText } from '../shared/err-text.mjs';
+import { createVisitClock } from '../shared/visit-timers.mjs';
 
 const OWNER = 'earth-day';
 const REACH = 4; // 走到站点 4m 内开讲
@@ -29,16 +32,16 @@ const POS = {
 
 let mode = 'idle'; // idle | walking | talking | fox | done
 let built = false;
-let beacon = null,
-  arrow = null;
+let arrow = null;
 let props = {}; // name → Object3D
 let globe = null;
-let speakTimer = null;
 let started = false;
 
 function scene() {
   return ctx.scene.worldManager ? ctx.scene.worldManager.getWorld('main').scene : ctx.scene.s;
 }
+// 光柱信标:建/拆/呼吸统一走 shared/beacon-manager.js(零 PointLight 铁律只在那儿写一次)
+const beacons = createBeaconKeeper(scene);
 function gh(x, z) {
   return ctx.media && ctx.media.desert ? ctx.media.desert.getH(x, z) : 0;
 }
@@ -55,17 +58,35 @@ function posOf(key) {
 }
 
 // —— 台词(同 scene7 范式:autoHide 按长度 + 心跳 + spent 幂等) ——
+// 两次治理叠在这一条链上,别把它们当同一件事:
+//  · M-03(2026-10-14 包 B)补的是**在场**这一半 —— 心跳只看 `dialogOpen() === false`,而离场时
+//    cancelWorld 关掉对话框同样满足它 ⇒ 下一句会弹在 B612/星球的场景里。
+//  · C4(2026-10-17)要的是**世代**这一半:离场时没人摘那只模块级 `speakTimer`(它只在自己那一拍里
+//    `inDesert()` 早退)⇒ 它成了条谁都不持有的孤儿。玩家回来重新到站,新世又开一条链;坏不坏取决于
+//    **旧那一拍到期那一刻有没有对话框开着**:开着 ⇒ 白跑一趟;没开 ⇒ 旧 `finish()` 落地 ——
+//    它先 `clearTimeout(speakTimer)` 把**新世**那条心跳摘掉(同一只单槽!),再 `speakSeq(i + 1)`
+//    替旧世把下一句开出来 ⇒ 同一站两条链同时在讲,`advance()` 走两遍 = **earthStep 一次跳两站**
+//    (`advance()` 写的是存档,不只是画面重播)。形态与 late-planets 那只单槽、与 2026-10-14 PR2
+//    在 hot.js 抓到的那四个单槽同源。
+// 机制与三条契约在 `shared/visit-timers.mjs`;沙漠只有一个世界,键就用 'main'。
+function inDesert() {
+  return (ctx.scene.activeWorld || 'main') === 'main';
+}
+const visits = createVisitClock(inDesert);
 function speakSeq(seq, i, done) {
+  const gen = visits.gen('main');
+  if (!visits.alive('main', gen)) return;
   if (i >= seq.length) {
     done && done();
     return;
   }
   const item = seq[i];
   let spent = false;
+  let beat = null; // 先声明再赋值:openDialog 若同步回调 onDone,直接引用 const beat 会撞 TDZ
   const finish = () => {
     if (spent) return;
     spent = true;
-    clearTimeout(speakTimer);
+    visits.cancel('main', beat); // 摘心跳必须走 cancel:裸 clearTimeout 会把句柄留在集合里,pending 从此虚高(2026-10-17 探针 ⑤ 实测 2)
     speakSeq(seq, i + 1, done);
   };
   const hold = Math.max(4600, ((item.en || '').length * 65) | 0);
@@ -77,10 +98,14 @@ function speakSeq(seq, i, done) {
     lock: true,
     onDone: finish,
   });
-  clearTimeout(speakTimer);
-  speakTimer = setTimeout(() => {
-    if (!ctx.ui.dialogOpen || !ctx.ui.dialogOpen()) finish();
-  }, hold + 2600);
+  beat = visits.later(
+    'main',
+    gen,
+    () => {
+      if (!ctx.ui.dialogOpen || !ctx.ui.dialogOpen()) finish();
+    },
+    hold + 2600
+  );
 }
 
 // —— 布景(全部 MeshBasic/Lambert 低模,零新资产) ——
@@ -235,7 +260,7 @@ function loadRealRoses(sc) {
       props.roses = meshes[0];
     },
     undefined,
-    (err) => console.warn('[earth-day] 玫瑰模型未载入,保留低模:', err && err.message)
+    (err) => console.warn('[earth-day] 玫瑰模型未载入,保留低模:', errText(err))
   );
   // 园心:玻璃罩 + 罩里的那一朵(第二次来才现身)
   const hero = new THREE.Group();
@@ -252,10 +277,14 @@ function loadRealRoses(sc) {
     const c = b.getCenter(new THREE.Vector3());
     d.position.set(-c.x * k, -b.min.y * k, -c.z * k);
     d.traverse((o) => {
-      if (o.isMesh) {
-        o.material = o.material.clone();
-        o.material.depthWrite = false;
-        o.material.opacity = Math.min(o.material.opacity, 0.3);
+      // instanceof 与 o.isMesh 在这里等价(three 把 isMesh 只放在 Mesh.prototype 上),
+      // 但只有 instanceof 能让 TS 认下来(同 gallery/crash-site.js 的既有口径)。
+      if (o instanceof THREE.Mesh) {
+        // GLB 玻璃罩是单 primitive(每 mesh 一个材质),克隆后按 Material 面写透明度。
+        const mm = /** @type {THREE.Material} */ (o.material).clone();
+        o.material = mm;
+        mm.depthWrite = false;
+        mm.opacity = Math.min(mm.opacity, 0.3);
         o.renderOrder = 2; // 透明罩最后画,里面的玫瑰看得见
       }
     });
@@ -275,12 +304,7 @@ function loadRealRoses(sc) {
 // —— 指引:光柱 + 悬浮箭 + 罗盘目标 ——
 function clearGuide() {
   const sc = scene();
-  if (beacon) {
-    sc.remove(beacon);
-    beacon.geometry.dispose();
-    beacon.material.dispose();
-    beacon = null;
-  }
+  beacons.remove('guide'); // 光柱:拆几何+材质,按 mesh.parent 摘(旧写法 scene() 取空时会抛)
   if (arrow) removeFloatArrow(sc, arrow);
   arrow = null;
 }
@@ -290,22 +314,17 @@ function guideTo(key) {
   if (!p) return;
   const sc = scene();
   const y = gh(p.x, p.z);
-  beacon = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.24, 0.42, 4, 10, 1, true),
-    new THREE.MeshBasicMaterial({
-      color: 0xffd9a0,
-      transparent: true,
-      opacity: 0.3,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-      fog: false,
-    })
-  );
-  beacon.position.set(p.x, y + 2, p.z);
-  beacon.userData.baseOpacity = 0.3;
-  beacon.name = 'earthBeacon';
-  sc.add(beacon);
-  arrow = spawnFloatArrow(sc, p.x, y + 5, p.z, { name: 'earthArrow' });
+  // 光柱参数与其余各章同源(createBeacon):顶口 = 0.42*0.55 = 0.231(旧这里手写 0.24,差 9mm)
+  const b = beacons.arm('guide', {
+    x: p.x,
+    z: p.z,
+    baseY: y,
+    h: 4,
+    r: 0.42,
+    opacity: 0.3,
+    name: 'earthBeacon',
+  });
+  if (b) arrow = spawnFloatArrow(sc, p.x, y + 5, p.z, { name: 'earthArrow' });
   const label = EARTH_UI.stops[key];
   ctx.ui.journey?.setPhase?.(OWNER, {
     world: 'main',
@@ -325,11 +344,15 @@ function advance() {
   guideTo(stopKey());
 }
 function arrive(key) {
+  const gen = visits.gen('main'); // 本次到站属于哪一世
   clearGuide();
   ctx.ui.journey?.clearGoal?.(OWNER);
   mode = 'talking';
   window.__earth = key;
-  const after = () => advance();
+  const after = () => {
+    if (!visits.alive('main', gen)) return; // 旧世的收尾(含 foxApi 那边)不许推进这一世的 earthStep
+    advance();
+  };
   switch (key) {
     case 'snake':
       return speakSeq(SCENE10.snake, 0, after);
@@ -405,7 +428,14 @@ export function createEarthDay() {
       ctx.events?.on?.('story:earthday', onStart);
       unsub.push(() => ctx.events?.off?.('story:earthday', onStart));
       ctx.scene.earthDayApi = {
-        state: () => ({ mode, step: step(), stop: stopKey(), due: earthDue(flags()) }),
+        state: () => ({
+          mode,
+          step: step(),
+          stop: stopKey(),
+          due: earthDue(flags()),
+          gen: visits.gen('main'),
+          pending: visits.pending('main'),
+        }),
         /** 探针:直接到某一站(不改存档以外的东西) */
         jump(n) {
           ctx.store.setNum('earthStep', n);
@@ -419,13 +449,13 @@ export function createEarthDay() {
       acc += dt;
       const t = performance.now() * 0.001;
       if (arrow) tickArrow(arrow, t);
-      if (beacon) beacon.material.opacity = 0.3 * (0.8 + Math.sin(t * 1.9) * 0.25);
+      pulseBeacon(beacons.get('guide'), t); // 呼吸(自转对圆柱本身不可见,与各章同一份实现)
       if (acc < 0.1) return;
       acc = 0;
-      const inMain = (ctx.scene.activeWorld || 'main') === 'main';
-      if (!inMain) {
+      if (!inDesert()) {
         // 离开沙漠:收起指引,回来再接上(对白中断的那一站从头讲)
         if (mode === 'walking' || mode === 'talking' || mode === 'fox') {
+          visits.bump('main'); // 换世写在收拾之前:旧世在飞的延时当场作废,而不是"到点了先不动"
           clearGuide();
           started = false;
           mode = 'idle';
@@ -448,7 +478,7 @@ export function createEarthDay() {
       if (Math.hypot(pl.p.x - p.x, pl.p.z - p.z) < r) arrive(key);
     },
     dispose() {
-      clearTimeout(speakTimer);
+      visits.bump('main'); // dispose 之后不该还有沙漠那一世的回调在飞
       clearGuide();
       unsub.forEach((f) => f());
       ctx.scene.earthDayApi = null;

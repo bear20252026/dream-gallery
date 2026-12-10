@@ -44,12 +44,19 @@ function reloadBigscreen() {
         });
       }
     })
-    .catch(function () {});
+    .catch(function (e) {
+      // 大屏配置拉取失败:BIG 保持空,下次媒体变更/循环再拉;补 warn 留痕(2026-11-11 空 catch 复核:可疑级)
+      console.warn('[video-wall] 大屏配置拉取失败,本轮无内容待重拉', e);
+    });
 }
 // 后台上传/清空大屏视频 → 立即重拉配置(下次循环生效)
-onMediaChanged(function (d) {
+// R6:接住 off 挂世界退订注册表(E2 同款;原丢弃 ⇒ 重装配叠双份 reloadBigscreen)
+const offVideoWallMedia = onMediaChanged(function (d) {
   if (d && d.dir === 'videos') reloadBigscreen();
 });
+if (typeof window !== 'undefined' && window.__onWorldTeardown) {
+  window.__onWorldTeardown(offVideoWallMedia);
+}
 reloadBigscreen();
 
 // ===================== 视频 DOM 元素（创建时无 src，避免自动加载） =====================
@@ -162,9 +169,21 @@ let sequenceStarted = false;
 let sequenceTriggered = false;
 
 /**
+ * playVideo 借 DOM 元素本身记账的四个句柄:世代号 + 两个事件回调 + 轮询定时器。
+ * 挂在 <video> 上(而不是模块变量)是有意的:同一时刻只有一条序列,但句柄必须活过
+ * 本次调用 —— 下一次 playVideo 要靠它们摘掉上一轮还挂在同一个元素上的监听器。
+ * @typedef {HTMLVideoElement & {
+ *   _vGen?: number,
+ *   _vEndedFn?: ((this: HTMLVideoElement, ev: Event) => void) | null,
+ *   _vCanPlayFn?: ((this: HTMLVideoElement, ev: Event) => void) | null,
+ *   _vPollId?: number | null,
+ * }} TaggedVideo
+ */
+
+/**
  * 播放单个视频，返回 Promise 在视频结束后 resolve。
  * 保持静音播放（浏览器限制），20s 超时兜底。
- * @param {HTMLVideoElement} el - 视频元素
+ * @param {TaggedVideo} el - 视频元素
  * @param {string} src - 视频 CDN URL
  * @returns {Promise<void>}
  */

@@ -3,14 +3,25 @@
 //      ②安全契约 —— 所有 /api/admin/* 与写操作(auth=token/write)不允许标注为 public;
 //      ③行为抽测 —— dispatch 对 token/write 路由的 401、upload guard 分流、未命中回落。
 import { describe, it, expect, beforeAll } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 // 必须在动态 import lib 模块之前设置(ESM import 提升规避,同 store.test.js 模式)
 process.env.TOKEN = 'vitest-token-abc';
 process.env.MULTI = 'off';
 process.env.PORT = '0';
+// 经 routes.js 会连带加载 lib/siteconfig.js,其启动期 mt 补发调 saveGateData ——
+// 不重定向就把开发者本机真实的 gate_data.json 改了,全量并发时还互相抢锁。
+process.env.GATE_DATA_FILE = path.join(
+  fs.mkdtempSync(path.join(os.tmpdir(), 'dg-lib-routes-')),
+  'gate_data.json'
+);
 
 const { ROUTES, dispatch } = await import('../../lib/routes.js');
-const { TOKEN } = await import('../../lib/config.js');
+// config.js 是这三道闸常量的唯一出处(2026-10-13);siteconfig 只是 re-export
+const { TOKEN, USER_LINKS_MAX, USER_LINKS_PER_PERSON, MYLINKS_RATE } =
+  await import('../../lib/config.js');
 
 function mockRes() {
   const res = {
@@ -82,7 +93,9 @@ describe('路由表结构契约', () => {
     // 2026-09-26: +3 /api/tts/stats 打点(public) + admin tts-stats 查询/清空(token×2)
     // 2026-09-26: +1 GET /tts-audio/<key>.mp3 台词音频边缘可缓存出口(CF 默认缓存 .mp3)
     // 2026-10-07: +1 GET /healthz 健康检查(审查#3 后半:发布后探活,只报进程活性与运行时长)
-    expect(ROUTES.length).toBe(58);
+    // 2026-10-12: +1 GET /api/admin/ai-usage AI 用量台账只读汇总(审计 P2 可观测性,auth=token)
+    // 2026-11-11: +1 GET /api/music/search 音乐搜索后端代理(审计 P1-1:第三方密钥收进服务器,auth=public 自带限流)
+    expect(ROUTES.length).toBe(60);
   });
 });
 
@@ -123,6 +136,18 @@ describe('dispatch 鉴权行为', () => {
   it('token 路由:正确 token(x-token 头)→ 放行', () => {
     const { res } = hit('GET', '/api/admin/list', { 'x-token': 'vitest-token-abc' });
     expect(res.code).not.toBe(401);
+  });
+
+  it('后台列表带出访客链接三道闸的读数(linkCaps),数字与 lib/config.js 那一份常量一致', () => {
+    const { res } = hit('GET', '/api/admin/list', { 'x-token': 'vitest-token-abc' });
+    const body = JSON.parse(res.body || '{}');
+    // 面板只显示"已用 n / 上限",上限这个数**不由前端抄**:两边都从 config.js 那一处来
+    expect(body.linkCaps).toBeTruthy();
+    expect(Array.isArray(body.userLinks)).toBe(true);
+    expect(body.linkCaps.used).toBe(body.userLinks.length);
+    expect(body.linkCaps.max).toBe(USER_LINKS_MAX);
+    expect(body.linkCaps.perPerson).toBe(USER_LINKS_PER_PERSON);
+    expect(body.linkCaps.ratePerMin).toBe(MYLINKS_RATE);
   });
 
   it('write 路由:TOKEN 已配置时无 token → 401(删除接口)', () => {

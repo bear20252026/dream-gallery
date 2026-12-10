@@ -1,5 +1,20 @@
 # 梦幻画廊 · 后台操作手册(仅限展出方阅读)
 
+## 2026-10-12 第四轮审计整改后的变化(只看这一节就知道"对访客有什么影响")
+
+- **「踢出」和「拉黑 IP」现在是真的断开**。以前只挡主页:被踢的人只要直接调用接口,聊天、留言、上传、语音合成照用不误。现在整个 `/api/*` 都先过这道判定,被拦返回 403 且禁止任何缓存回放。**只有 4 条"回心转意"的通道仍然开着**——查看自己的状态、提交重新申请、补充身份凭据、以及那条让踢出动作秒级生效的推送;所以被踢的人看得到"你已被请出"的页面,也能正常递交申请,但进不来。
+- **白板作品不能再被陌生人顶掉**。以前知道墙上某幅画的文件名(后台列表、作品墙、`/api/files` 里都能看到)就能匿名覆盖它。现在新画的名字由服务器发,想改动只能改**自己那幅**:没表明身份 → 401;别人的或 2026-10-12 之前的老作品 → 409(原画一个字节都不会动)。**你(后台 token)的权限照旧**:可以自己挑名字、可以直接覆盖换画。⚠️ 存量老作品在台账里**没有归属记录**,任何人都不能匿名覆盖(等于永久保护),也不会自动归给某个访客——要认领只能人工核对。
+- **照片缩略图与原图同权**。以前本人私有照片的原图 403、但 1024px 缩略图人人可取;现在缩略图先归回原图再判定,CDN 缓存分级也跟着改成 private。前台画面不会因此断图(取不到缩略图会自动回退原图)。
+- **访客自建链接(「📷 上传/链接」里加的自定义链接)加了限制**:必须有有效入馆身份才能提交(否则 401,提示回游戏页重新进入)、每人最多 10 条(超了 400)、全站最多 300 条(超了 503 并给出恢复时间)、每分钟最多 20 次请求(超了 429)。全站上限在**写数据库之前**判,不是写完再说"不行"——旧口径是"单条记录最多 10 项 + 无总量",刷一条新记录就能绕过,现在两条都封住了。**300 这个量级是我定的,要改告诉我**(改代码里的常量,不是环境变量);批量清理去后台「展示区」。
+- **磁盘与并发有了硬闸门(防写满)**:剩余空间低于 2GB、或在途上传超过 4 个,匿名上传直接 503(带"稍后再试"的秒数,此时一个字节都还没写);**你的后台 token 上传不受此限**(归档批量是正当负载)。空间读数取自系统调用,读不到时只保留并发闸并告警一次。
+- **改昵称**:`POST /api/entry/rename` 仍是公开接口,但被封禁身份会被上面那道闸 403;访客端的自助改名入口早就是死代码,实际只有后台审批页在用。要给访客改名就走审批页的「备注设备名」。
+- **首屏白下的约 2MB(2026-10-12 量出来并修掉;尚未随发布上线)**:用浏览器网络层实测线上首访,发现有 7 个文件被**下载两遍**,合计约 2MB 白费:
+  ① 协议面板那首配乐(`00001.m4a`,1.6MB)——2026-10-03 剧情音乐取代了它,但代码里还留着一行"打开页面就下载"的写法,而且**没有任何地方播放它**,于是每次首访下完 1.6MB 又被浏览器掐掉(后台"访客报错"里那条 `ERR_ABORTED` 就是它)。现在改成"真要起播才创建"。
+  ② 43 条"提前预热"链接少写了一个属性(`crossorigin`),导致预热的文件和随后真正使用它的请求**不是同一个缓存键**,永远互不命中 ⇒ 最大的两个 JS(three 231KB、main 126KB)各下两遍。补上后本地同条件复测:重复下载 0 次、首屏入网 2855KB → 1632KB。
+  ⚠️ 这条修正在**前端与构建配置**里,要等下一次发布才到访客手上;新增的 `boot-cost-probe` 会把"又有人把 `crossorigin` 删了 / 又多了个白下的大文件"直接判成失败。
+- **紧急开关汇总(环境变量)**:`TOKEN_QUERY=0`(公网禁 query 传 token,生产已启用)、`DISK_MIN_FREE_BYTES`(默认 2GB,低于它就拒匿名上传)、`UPLOAD_MAX_INFLIGHT`(默认 4)、`RETENTION_DISABLED=1`、`RETENTION_DELETE_APPLICANTS=1`(默认关,只打标记)、`R2_OUTBOX_DISABLE=1`、`NSFW_MODERATE=1`。⚠️ 开着 `TOKEN_QUERY=0` 时,白板页请从画廊内正常进馆后打开(吃访客 Cookie);旧的"甩一个 `whiteboard.html?token=<TOKEN>` 链接"仍然可用(走后台权限),但**别把带 token 的 URL 发进聊天/群**——它会留在浏览器历史与访问日志里。
+- **不是环境变量、写死在代码里的数**:`USER_LINKS_PER_PERSON=10` / `USER_LINKS_MAX=300` / `MYLINKS_RATE=20`(2026-10-13 起定义在 `lib/config.js`,`lib/siteconfig.js` 只是 re-export ⇒ 全仓只有一份值)。要调这几个口径得改代码再发布——告诉我数字即可,别自己在服务器上改。
+
 ## 2026-10-03 发布版本
 
 本次网站版本包含下述小羊同行、首次旅程第四轮及引导改造。保留原B612星球外观和开场→沙漠→家的回忆→国王星的顺序，增加主动观察、任务续接与手机飞行操作。下方“本地待发布”是开发时的历史记录。此次发布保留现有访客数据与配置。
@@ -46,7 +61,7 @@
 
 - **开启邀请函即放行**:访客首页看到 💌 邀请函,点「开启邀请函」直接进,无需你同意。身份以 IP+UA 为主、设备指纹(屏幕/时区/语言/平台/canvas)为辅;同一个人换 App(如千问转接)也会归并到同一条记录。
 - **昵称**:访客进馆后自己设置(5 秒弹窗 + ⚙设置),你在审批页看到他的最新昵称。
-- **审批页仍可**:撤销批准(送回首页)、拒绝、拉黑/关注 IP、备注设备名。被踢/待重审设备**无法用伪造探针头绕过**门禁(2026-09-18 P1#1)。
+- **审批页仍可**:撤销批准(送回首页)、拒绝、拉黑/关注 IP、备注设备名。被踢/待重审设备**无法用伪造探针头绕过门禁**(2026-09-18 P1#1),**且 2026-10-12 起连 API 也一起挡住**(聊天/留言/上传/语音/AI 配文全部 403;只有"看状态、重新申请、补身份、接收踢出推送"这 4 条还开着)。
 
 ## 二、入馆答题(建筑内第二道门)
 
@@ -70,6 +85,7 @@
 - 访客「📷 上传/链接」→ 传照片(≤5MB,不限张数)→ 立即上墙,只有自己可见;`/api/vision/analyze` 生成配文(低价视觉模型,审核不过/失败则用回退句「这张照片,已替你好好珍藏。」)。
 - 上墙后金色路标(虚线+流光)引导访客找到作品。
 - **你在「文件管理」看到全部照片**(含白板作品):缩略图、AI 配文、上传者、预览/下载/复制链接/删除。
+- **慢网速访客走的"分片上传"通道不当场压视频**(那是有意的:晚高峰在 2 核服务器上排队转码会把别人的请求一起拖慢)。代价原先是这批人的视频永远保持 `.mov/.mkv` 等原容器,Firefox 之类浏览器可能放不出来;**2026-10-13 起改为"空闲补转"**:服务启动后先扫一轮、之后每小时一轮,把这些访客上传的视频投进同一条低优先级(nice 19)串行队列补成 `.mp4`。你会看到的两处效果:①文件管理里这批视频的**文件名可能从 `.mov` 变成 `.mp4`**(归属与分享链接跟着走,是既有压缩通道的老行为);②磁盘占用下降。**你手工 scp 到 `videos/` 归档的文件不会被改名** —— 补转只碰后台有上传归属记录的那些。盘紧张或取不到盘余量时整轮不捡,只在日志留一行 `[upload] 分片视频补转:本轮不捡(lowdisk…)`。想暂停:设 `VID_NORMALIZE_MAX=1`(减到最慢)或重启时不带它。
 
 ## 五、彩蛋(说明书里只做了暗示,别声张)
 
@@ -79,8 +95,10 @@
 
 ## 六、反刷防护(2026-09-20 起**超限硬拒**,不再只预警)
 
-- **公开上传(照片/视频/白板)四类自动检测**:🚨 速率(同设备 10 分钟 >8 个文件)、📦 大单(单文件 >300MB)、💾 累计(同设备 >2GB)——**超限即删文件并返回 429**;🛑 全盘(photos+videos >10GB)仍只预警不拦单人(不因他人占盘连坐)。
+- **公开上传(照片/视频/白板)四类自动检测**:🚨 速率(同设备 10 分钟 >8 个文件)、📦 大单(单文件 >300MB)、💾 累计(同设备 >2GB)——**超限即删文件并返回 429**;🛑 **全盘水位 2026-10-12 起改为真拦截**:剩余空间低于 `DISK_MIN_FREE`(默认 2GB)或在途上传超过 `UPLOAD_MAX_INFLIGHT`(默认 4 个)时,匿名上传直接 503 + `Retry-After`,**此时一个字节都还没写到盘上**;你自己的后台 token 上传豁免(归档批量是正当负载)。此前"占满 >10GB 只预警不拦单人"这条已作废——磁盘被写满时连正常上传都做不了,预警救不了场。
 - **白板作品同样受速率硬拒**(匿名公开通道,2026-09-20 起),且图片过 NSFW 审核;**开启审核且审核不可用时白板 fail-closed**(挂 `pending`:文件保留、暂不上墙、复核通过后自动上墙)。未开启审核时照旧放行(成本策略,见「环境变量」)。
+- **白板覆盖只认归属(2026-10-12)**:新作品名由服务器签发,前端保存后必须改用服务器返回的名字;再次保存同一幅要靠 Cookie 里的入馆身份,服务器台账上 `aid` 是你才允许覆盖。**没身份 401、动别人的或老作品 409**,判定发生在打开文件之前,原图字节与它的分享令牌一个都不动。你走后台 token 上传仍可挑名与覆盖。
+- **访客自建链接 `/api/mylinks`(2026-10-12 加固)**:必须有有效入馆身份(否则 401)、每人 10 条(`USER_LINKS_PER_PERSON`,按归属 vid 计,超了 400)、全站 300 条(`USER_LINKS_MAX`,超限 503 + `Retry-After`,而且**在写库之前**就拒)、每分钟 20 次(`MYLINKS_RATE`,走 `lib/abuse.js` 的 `mylinks` 桶,超了 429)。旧行为是"单条记录最多 10 项 + 无总量",刷一条新记录就能绕过,现在两条都封住了。
 - **「我的上传」归属只认本人浏览器 Cookie 里的 vid(2026-10-11 变更)**:此前"同 UA 即同一人"的兜底已摘除——**同款机型/同版本浏览器的两个陌生访客,过去能互相看到对方私有上传的文件名并拿到其永久 `?mt=` 令牌**(审计 DG-SEC-001/002)。现在:①带归属标记 `aid` 的记录(2026-09-18 之后全部)只认 `aid === 本人有效 vid`;②极老的无 `aid` 记录仍可按 UA 命中,但**必须该访客自己有一个有效 vid**,并在命中当场把归属绑给这个 vid(一次性迁移,之后别人撞 UA 也领不走)。
 - **对访客的可见后果(须知)**:清理过 Cookie、或 App 内置浏览器拒 Cookie 的人,**其 2026-09-18 之后上传的照片无法自助认领**(文件仍在服务器,按数据保留铁律不删),需后台人工核对;会话 30 天空闲过期则由 `entryGate` 自愈(本人 Cookie 即恢复,不需批准)。**聊天/一念墙的昵称显示仍按 UA 取**(纯展示、不涉数据),同 UA 撞车时可能显示他人昵称 —— 挂待议。
 - **表现**:审批页顶部红色预警卡实时列出(类型/明细/设备/IP/文件),涉事设备自动打「⚠ 可疑」标记。
@@ -90,6 +108,7 @@
 ## 七、链接点击档案(仅后台可见)
 
 - 访客每点一次链接,落一条完整档案:时间、昵称、IP+归属地、UA、品牌、电量网络、设备指纹、点了哪个链接、目标 URL、馆内坐标。存 `linkClicks`(5000 条上限)。
+- **访客「来自哪里」的口径变了(2026-10-14)**:原先后台显示的省市 + 运营商查的是第三方 ip-api.com,而**它的免费层只有 HTTP**——代码走 HTTPS 拿到的是 403,又是一段合法 JSON,于是旧实现静默写成「未知」并被缓存永久钉住,你看到的归属地其实一直是空的,同时还把访客 IP 发给了第三方。现在改成只用 Cloudflare 已经算好的**国家/地区**(不再有任何出网、不再披露第三方):粒度降到国家级,省市与运营商没有了。列表接口带 `geo` 读数(`header/noHeader/noProxy/local` 四种原因分开计数),「清空 IP 定位缓存」原义不变(旧数据里的「未知」清掉后会被新读数覆盖)。
 - **答题全量留档**:`quizAttempts[].fullReview`(访客端不下发,只后台可见)。
 - **后台查看**:「展示区」页底部=点击记录;「答题记录」页点开卡片=全量详情。
 - **导出**:「展示区」页两个按钮——`导出 Excel`(xlsx 双 sheet);`导出 PDF`(浏览器另存)。**批量清理**按钮一键清空点击记录。
@@ -97,7 +116,7 @@
 ## 聊天室
 
 - 设置页「💬 聊天」:全员共享,**只留最近 100 条**;发言 ≤140 字、每设备 3 秒一条;昵称=雅号。
-- **@昆仑之灵**:触发 AI 回帖(复用 AI 双通道,≤60 字古雅口吻,每设备每天 10 次,失败静默)。
+- **@B612之灵**(旧称 @昆仑之灵 同样有效;触发词表单一源 = `src/shared/chat-words.mjs`,界面提示与后端判定共读它):触发 AI 回帖(复用 AI 双通道,≤60 字古雅口吻,**每 IP 每分钟 6 次**,超限本次静默不召唤,失败静默)。⚠️2026-10-17 修正:这一行原来写的是"每设备每天 10 次"——那种日限早在 2026-09-24 就已整体拆除,补上的洪水防护是按 IP 每分钟。
 - 清理:改数据的 `chat` 数组后 `pm2 restart gallery`(进程持内存副本,直接改文件会被覆盖)。
 
 ## 其他机关
@@ -115,18 +134,37 @@
 | `CSP_UNSAFE_EVAL` | 未设 | 设 `1` 恢复完整 unsafe-eval(排查 Three 动态着色器;默认 wasm-unsafe-eval 已够用) |
 | `CORS_ORIGIN` | cloudbear.cloud | 跨域允许源,**按逗号分隔的 allowlist 解析**(预检与真响应同一处判定,命中才回显该 Origin + `Vary: Origin`;把逗号串当单值回显永远匹配不上);本地(按 socket 来源判定)自动放行 `*` |
 | `USE_SQLITE` | 开 | 设 `0` 回退 JSON-only(测试探针自动使用) |
+| `SHADOW_WRITE` | 开 | **2026-10-12 新增(R1 影子双写)**:设 `0` 整体停用四个热集合(chat / 点击 / 客户端报错 / 访问)往 SQLite 真表的多写一份——不建表、不写、不回填、连后台"清空"的连带清表也不做。**读路径本来就不碰新表,所以关掉它对页面行为零影响**,只是停止为将来"切读"攒数据;`USE_SQLITE=0` 时它自动无效。⚠️`RETENTION_DISABLED=1` 现在是**两边一起闸**(数组与真表都不裁),不会出现"数组裁了、表里老数据还在"那种半吊子保留期 |
+| `VID_NORMALIZE_MAX` | 3 | **2026-10-13 新增**:每轮"分片视频补转"最多捡几个文件投进后台压缩队列(见「视频与压缩」)。设大只会让一轮活儿更多,判定条件不变 |
+| `VID_NORMALIZE_SCAN_MS` | 3600000 | 补转扫描间隔(毫秒)。服务启动先扫一次,之后按这个间隔 |
 | `GATE_DATA_FILE` | 根/gate_data.json | 数据文件重定向(测试隔离用);SQLite db 随之同目录派生 |
 | `NSFW_MODERATE` | 关 | 设 `1` 开启上传图片 AI 审核(有调用成本)。**2026-10-11 语义变更**:审核已开却**拿不到结论**(AI 全通道失败/超时/取样失败)时,匿名公开展品(白板)改为 **fail-closed**——文件保留但挂 `pending`、不上墙也不下发,复核通过后自动回归;私人上传仍按"自己看自己"放行。默认关这一成本策略不变 |
+| `DISK_MIN_FREE_BYTES` | 2GB | **2026-10-12 新增**:目标盘(photo/video 所在目录)剩余低于此 ⇒ 匿名上传一律 503 + `Retry-After`,**此时一个字节都没写**;`DISK_MAX`(旧的水位线)从"只预警"升为真拦截。**你的后台 token 上传豁免**(归档批量是正当负载)。`statfs` 读不到时(某些容器/特殊挂载)只保留并发闸并告警一次,不阻断服务 |
+| `UPLOAD_MAX_INFLIGHT` | 4 | **2026-10-12 新增**:进程内同时写盘的请求数上限(2 核小机的实测口径)。超出的匿名上传直接被拒并记一条预警。没带 `Content-Length` 的匿名请求按 8MB 预约额度——**没声明就不给匿名体积开空头**;漏还的槽位由 5 分钟兜底闸自动回收 |
+| 访客链接三上限 | 10 / 300 / 20 | ⚠️**不是环境变量**,是 `lib/config.js` 里的常量 `USER_LINKS_PER_PERSON` / `USER_LINKS_MAX` / `MYLINKS_RATE`(2026-10-12 起生效:每人 10 条按归属身份计、全站 300 条在写库之前拒、每 IP 每分钟 20 次)。要调口径改代码并发布。**后台「展示区 → 访客链接」现在带读数**:面板顶部「已用 n / 全局硬上限 300」,用到八成提示「留意」,满了红字「访客再添加会收到 503,需在这里删几条」。 |
+| 分片视频补转 | 3 / 每小时 | `VID_NORMALIZE_MAX`(每轮最多捡几个)与 `VID_NORMALIZE_SCAN_MS`(间隔)是环境变量;**参与补转的文件名清单不是环境变量,是代码里的常量 `lib/upload/transcode.js` 的 `NORMALIZE_EXT`**(现含 mov/m4v/mkv/avi/flv/wmv/ts/m2ts/3gp/mpg/mpeg,**不含 mp4 与 webm**——它们本来就能播)。要加或减格式改这一处 |
 
 ## 服务器与部署纪律
 
-- **服务器**:阿里云 `101.133.235.110`,pm2 名 `gallery`,目录 `/opt/gallery/`(**不是 git 仓库**,同步靠 scp);SSH 密钥 `~/Downloads/网站私钥bear1.pem`。
-- **SSH 信任(2026-10-11)**:脚本不再用 `StrictHostKeyChecking=no`,改 **`accept-new`**(首次信任、之后主机密钥变更即拒);仓库里存在 `scripts/known_hosts` 时自动固定使用。锁定动作:`bash scripts/deploy.sh --pin-hostkey` → **带外核对打印的 SHA256 指纹** → `mv scripts/known_hosts.new scripts/known_hosts` 并提交(信任锚不凭空写死)。私钥解析优先级 `SSH_KEY`/`GIT_SSH_COMMAND` → `~/.ssh/gk-deploy.pem` → 桌面「交接笔记」兜底(仅这条 `chmod 600` 且退出时删);登录用户抽成 `SSH_USER`(默认仍 root,切非 root 属服务器侧改造)。
+- **服务器**:阿里云源站,pm2 名 `gallery`,目录 `/opt/gallery/`(**不是 git 仓库**,同步靠 scp)。⚠️源站地址不再写进公开仓库(2026-11-11 审计 P3-1):部署脚本从 `HOST` 环境变量或仓库根 `.deploy-host.env`(gitignore)读取,地址见主人私密交接记录;SSH 私钥只接受 `SSH_KEY` 或 `~/.ssh/gk-deploy.pem` 两个受控来源(见下条)。
+- **SSH 信任(2026-10-11)**:脚本不再用 `StrictHostKeyChecking=no`,改 **`accept-new`**(首次信任、之后主机密钥变更即拒);仓库里存在 `scripts/known_hosts` 时自动固定使用。锁定动作:`bash scripts/deploy.sh --pin-hostkey` → **带外核对打印的 SHA256 指纹** → `mv scripts/known_hosts.new scripts/known_hosts` 并提交(信任锚不凭空写死)。私钥来源**只有两个**:`SSH_KEY`(或 `GIT_SSH_COMMAND` 里的 `-i`)→ `~/.ssh/gk-deploy.pem`;⚠️**2026-10-12 删掉了第三条"从桌面「交接笔记」markdown 抽明文私钥写到 /tmp"的兜底**(那条路会在崩溃时把明文私钥留在世界可读目录里,源头本身也是明文 md)。现在两个来源都没有 ⇒ `deploy.sh`/`backend-sync.sh` 直接 exit 1、`verify-drift.sh` exit 2,并把恢复办法打出来(设 `SSH_KEY=<路径>`,或把耐久私钥放回 `~/.ssh/gk-deploy.pem` 并 `chmod 600`)。**你桌面那份交接笔记我一个字没动**,要不要迁进 Windows OpenSSH Agent / 1Password 由你定;登录用户抽成 `SSH_USER`(默认仍 root,切非 root 属服务器侧改造)。
 - **后端备份位置(2026-10-11)**:`backend-sync.sh` 的 `.bak-<时间戳>` 已**移出 web root** → `/opt/gallery-backups/backend/`(相对路径扁平化防撞名,留最近 10 份)。此前它落在 `/opt/gallery`,而 `*.bak-时间戳` 同时绕过黑名单的两条结尾锚规则,等于公网可下载后端源码。
-- **改前端**(src/ 或根 html):`npm run build` → 先传 `dist/assets/*` 再传 `dist/*.html`+`sw.js`+`manifest.json`,不用重启。`deploy.sh` 现按**本次 tar 清单差集**清理 `assets/`(仍保留最新 3 个 `main-*.js`,防旧 HTML 被 Cloudflare 边缘缓存后 404),根级只删"受控 Vite 入口清单"里的旧入口,拿不准的只打印 WARN 不删;`--no-prune` 跳过,`--no-models`/`--no-backend`/`--dry`/`--yes` 原义不变。**新增根级公开文件必须同时登记进 `lib/security.js` 的根级白名单**,否则公网 404(与 deploy 的入口清单同源,防漂移)。
-- **改后端**(server.js/lib/):scp 后**必须** `pm2 restart gallery --update-env`;`pm2 restart` 现用 `--kill-timeout 25000` 配合服务端 15s 优雅排空(旧值 9000 会把排空中的长请求 SIGKILL)。
+- **改前端**(src/ 或根 html):`npm run build` → 先传 `dist/assets/*` 再传 `dist/*.html`+`sw.js`+`manifest.json`,不用重启。`deploy.sh` 现按**本次 tar 清单差集**清理 `assets/`(仍保留最新 3 个 `main-*.js`,防旧 HTML 被 Cloudflare 边缘缓存后 404),根级只删"受控 Vite 入口清单"里的旧入口,拿不准的只打印 WARN 不删;`--no-prune` 跳过清理。**⚠️2026-10-12 起这批开关的语义变了**:`--yes` = 授权非交互同步后端(不加它而在管道/CI 里跑,后端同步直接硬失败 exit 4,部署在上传前端**之前**就中止);`--no-backend` = 不上传后端**但仍校验**,一旦真有差异就 exit 6(确认要带着差异上线才加 `--allow-backend-drift`,此时结尾打 `DEPLOY_PARTIAL`);`--no-models`/`--pin-hostkey` 原义不变;新增 `--check`(强制逐文件漂移复检,默认已开)与 `--no-drift`(主动放弃字节级证据,会打 `::AUDIT::`)。完整用法 `bash scripts/deploy.sh --help`。**新增根级公开文件必须同时登记进 `lib/security.js` 的根级白名单**,否则公网 404(与 deploy 的入口清单同源,防漂移)。
+- **改后端**(server.js/lib/):顺序是**后端先、前端后**(新后端跑旧前端是安全的;反过来新页面会打到没有的接口上)。`backend-sync.sh` 现在有**退出码契约**:`0` 一致或已上传且 md5 复核通过 / `1` 上传或复核出错 / `3` 你在终端里答了 N / `4` 非交互又没 `--yes` / `5` `--check` 发现有差异。任何一个非 0 都会**中止部署**,不再"警告一句然后继续"。独立跑同步:`bash scripts/backend-sync.sh`(会列差异并问 y/N)或 `--yes`;只想看差异:`--dry`;只问有没有差异(给脚本用):`--check`。
+  ⚠️**"哪些文件算后端"现在只有一个出处:`scripts/backend-files.sh`**(`backend-sync.sh` 与 `verify-drift.sh` 共用它,别再在任何调用方写 glob)。原因:2026-10-12 之前它写死 `lib/*.js`,而 **glob 不递归**——后端拆出 `lib/repo/`、`lib/upload/`、`lib/migrations/` 之后那 14 个文件**一个都不会被上传**,线上 `Cannot find module` 反复重启 = 全站 502,而 md5 差集、上传、复核会**全部绿灯**(清单本身漏看那些目录)。现在同步与复核之前都会先跑 `node scripts/admin/check-backend-manifest.cjs`:它拿 dependency-cruiser 解析出的**真实依赖图**跟清单比对,凡是"代码里 require 得到、清单里没有"的文件(以及 `lib/migrations/*.sql`、清单里本地不存在的幽灵文件)一律点名并 exit 1,拿不到依赖图则 exit 2 同样中止(判不了 ≠ 没问题)。以后新增后端子目录或新扩展名,只改 `backend-files.sh` 那一处。
+- **改完必须重启**:`pm2 restart gallery --update-env --kill-timeout 25000`(配合服务端 15s 优雅排空;旧值 9000 会把排空中的长请求 SIGKILL)。`deploy.sh` 第 6 步现在**从 `pm2 status` 的输出里读到 `gallery … online` 才算过**,读不到就把 `ssh … 'pm2 logs gallery --lines 50'` 的处置命令打出来并退出;第 8b 步用 **`scripts/verify-drift.sh`(新,只读)** 逐文件比对"服务器上的字节 == 本次发出去的字节"(后端 + 前端 dist;退出码 0 一致 / 1 有漂移 / 2 连不上或清单为空——**2 也算失败,状态未知不等于一致**),可随时单独跑一次:`bash scripts/verify-drift.sh --backend-only`。
+- **事后核对线上用哪条命令(2026-10-12 实测后写死,别再猜)**:网站的前端构建**不可复现** —— 同一份代码重新构建一次,79 个 JS 文件的哈希名会全部变。所以:①发布流程内部的逐文件比对(`deploy.sh` 第 8b 步)是有效的,因为它比的就是刚上传那一份;②**事后单独**跑 `bash scripts/verify-drift.sh` 会因为"本地是新构建、线上是旧构建"报一堆"服务器缺文件"——脚本现在会区分这种情况:如果线上首页引用的资源全都取得到,它打 **exit 2「无法判定」**并说明原因(**既不说成功也不说坏了**,因为这种时候确实判不出来);要日常核对请跑 **`bash scripts/verify-drift.sh --backend-only`**(后端文件可复现,退出码 0=一致 / 1=有差异 / 2=连不上);③"线上到底是哪一次提交"看**构建里嵌的短哈希**:`ssh` 上去 `grep -rl <短哈希> /opt/gallery/assets/entrygate-*.js` 有结果就是它,**看文件时间不算证据**(解包会保留旧时间)。
+- **每步结论有台账**:部署过程会把 BACKEND/FRONTEND/RESTART/MODELS/VERIFY/DRIFT 六项结论写进 `.tmp/deploy-state.env`,失败收尾时打印"已发出的部分"。结尾标记四种:**`DEPLOY_OK`**(前后端同源 + 线上 http_code/healthz/chunk 三项齐)、`DEPLOY_PARTIAL`(后端被你放行没同步 / 模型同步出错)、`DEPLOY_FAILED verify`、`DEPLOY_FAILED drift`。**别只看"脚本没报错"**——过去 `cmd | tail` 这类写法把真实退出码吃掉,就是"新前端 + 旧后端"事故的成因。
 - **数据层**:SQLite 主库(`gate_data.db`,WAL)+ JSON 镜像原子写双保险;`USE_SQLITE=0` 可回退。⚠️ 例外:链接埋点现走**内存攒批(2s / 20 条)**再落库——公开接口每请求做一次整库 snapshot 写会被刷成 DoS;代价是后台 `linkClicks` 最多滞后 2s,「清空点击」会连带作废在途批次。
-- **上线前必跑**:`npm test`(test-store 4 + test.js 108 + **test-session 46** + **test-upload-security 20** + test-mobile 6)、`npx vitest run`(**713 项 / 71 文件**)、`npm run lint`、`npm run typecheck`、`npm run deps`、checkJs 计数不得超过 `scripts/checkjs-baseline.txt`(单一真相,**CI 超基线即 fail**,不再只 warning;每批重构往下压)、`npm run test:scene`(截图回归 4 检查点)、`node scripts/probe/security-fix-probe.js`(13 项)、**`scripts/probe/sw-admin-bypass-probe.cjs`(14 项)+ `scripts/probe/admin-credential-hygiene-probe.cjs`(24 项)**。全绿才部署。
-- **发布闸门(2026-10-11)**:`scripts/release.sh` 在 `git push origin main` 之后会**等 GitHub Actions 跑完、读 `conclusion` 字段判成败,红了或取不到即中止**(此前 CI 只是"线上已发布"的事后验证)。急用 `--no-ci`(或 `SKIP_CI_GATE=1`),或 `bash scripts/deploy.sh` 直接部署已 push 的 HEAD。
+- **2026-10-12 起库里多出四张真表**(`chat_messages` / `click_events` / `client_errors` / `visits`,见 `lib/migrations/001_hot_tables.sql`):**现在只是"旁边多写一份"的影子双写,读的还是老路径**,后台看到的数字与页面行为都不变,你不需要为此做任何事。要核对两边是否一致:`node scripts/admin/table-parity.cjs`(退出码 `0` 一致 / `1` 有差异 / `2` 无法比对;`2` 也算没通过)。真正"改从新表读"要等这条命令连续跑绿之后再谈,属于另一次发布。**别手工删这几张表或改 `lib/migrations/` 里已经跑过的文件**——迁移器发现内容变了会拒绝执行并点名(这是设计,不是故障)。
+- **上线前必跑**:`npm test`(test-store 4 + test.js 108 + **test-session 46** + **test-upload-security 20** + test-mobile 6)、`npx vitest run`(**1107 项 / 97 文件**,2026-10-15 19:37 实测)、`npm run lint`、`npm run typecheck`、`npm run deps`(depcruise,**no-circular 是硬闸**:后端模块之间成环直接红;`lib/local-request.js` 就是为了断 `admin → security → siteconfig → admin` 那个环而存在的纯谓词叶子模块,别把它合并回去)、checkJs 计数不得超过 `scripts/checkjs-baseline.txt`(单一真相,**CI 超基线即 fail**,不再只 warning;每批重构往下压)、`npm run test:scene`(截图回归 4 检查点)、**`npm run build && node scripts/probe/boot-cost-probe.cjs`**(首屏真实入网字节闸:2026-10-12 起因这条量出"每个访客首访白下约 2MB",见下方「首屏白下的 2MB」条)、**`node scripts/probe/api-ban-upload-probe.cjs`**(踢出/拉黑与白板归属的端到端验收 22 项,自起本地服、不碰线上)、`node scripts/probe/security-fix-probe.js`(2026-10-12 起 **18 项**:vision 那组断言已改成钉"无设备日限 / 连 6 次放行 / 第 7 次 429 / 超限后缓存命中仍 200",linkClicks 上限改钉 `CLICK_CAP`)、**`scripts/probe/sw-admin-bypass-probe.cjs`(14 项)+ `scripts/probe/admin-credential-hygiene-probe.cjs`(线上实测 23 项通过)**、**`node scripts/admin/probe-isolation-guard.cjs`**(2026-10-15 建的数据根隔离闸:凡是自己起 `server.js` 的脚本都必须把数据根指到临时目录,否则 CI 直接红;豁免清单 `scripts/probe-isolation-allowlist.txt` 只许缩短)。全绿才部署。⚠️**"全绿"要读结果字段而不是看命令跑完**:`cmd | tail` 的 `$?` 属于 `tail`;`--check`/`--dry` 这类只读命令也必须看退出码。⚠️`scripts/probe/media-rules-probe.js` **已退役,别再当验收项**(2026-10-15 定性:它抽查的图库照片夹具 2026-09-06 就随「照片全库退役」删光了,特殊模式也整体删除;加上本地 `models/` 只有 6 个文件、场景建不起来 ⇒ 90 秒超时**属环境限制不是回归**):现在它**默认拒绝运行**并 `exit 2`(不置 `MEDIA_RULES_PROBE_FORCE=1` 就不跑,因为它的 `spawn` 不打 `GATE_DATA_FILE`/`SQLITE_PATH`,一跑就拿仓库根 `gate_data.json`/`gate_data.db` 起服)。**注意 `exit 2` 既不是通过也不是失败,是"没跑"**。可见性决策表在本机由 `src/__tests__/mediarules.test.js`(12)+ `lib-thumb-gate.test.js`(14)+ `scripts/test/test.js` 媒体门禁段(12)+ `api-ban-upload-probe.cjs`(22)钉,线上部署后用 `curl` 复核"公开名 200 / 未知或私有缩略图 403"。
+- **发布闸门(2026-10-11 建,2026-10-12 收紧)**:`scripts/release.sh` 在 `git push origin main` 之后会**等 GitHub Actions 跑完、读 `conclusion` 字段判成败,红了或取不到即中止**。新增:`--yes` 整套非交互(透传到 deploy.sh 再到 backend-sync.sh);第 2 步会先做一次**后端漂移预检**(`backend-sync.sh --check`,只读不上传),确有差异而你又不在终端里、也没给 `--yes` ⇒ 立刻 `RELEASE_FAILED` 收场,不再烧完十几分钟构建才卡在部署阶段。**逃生门现在必须署名**:`--no-ci=<一句原因>`(或 `SKIP_CI_GATE=1 NO_CI_REASON='…'`),**不给原因直接拒绝执行**;每次绕过会往 `.tmp/no-ci-audit.log` 追加一行 `ts/actor/branch/commit/reason`(本地、不进仓库),半年后还能复盘"当时为什么绕的"。失败一律打 `RELEASE_FAILED`,成功打 `RELEASE_OK <commit>`。
+- **分支保护(2026-10-12 配置,`main`)**:合并进 main 的 PR 必须先用两个状态检查 **`build-and-test`** 与 **`smoke`**;禁 force push、禁删分支、分支必须与 HEAD 同步。⚠️**对"管理员直推"刻意没有加强制**(`enforce_admins=off`):试过打开它,结果你的 `bash scripts/release.sh` 在第 6 步 push 时直接被 GitHub 拒绝(`2 of 2 required status checks are expected`——新 commit 还没跑过检查,而检查只能在 push 之后跑,死锁),等于把发布通道打死。所以现状是**两道闸各管一段**:GitHub 管住 PR 合并,`release.sh` 自己的 CI 闸门管住"直推之后要部署的那个 commit"(红/取不到/离线一律不部署,2026-10-11 起)。**要让 GitHub 也管住你自己的直推,唯一办法是把发布流程改成分支→PR→等 CI→合并**——这会改你的日常操作,我没有擅自改,等你一句话。
+- 这两个 required 名字是从真实 run 里核对来的(GitHub 的检查名 = 工作流里的 **job 名**,不是文件顶部那个 `name: CI`;照抄 `CI` 会让保护永远卡在 pending)。`build-and-test` 现在跑 4 条后端脚本(test-store / test / test-session / test-upload-security)+ lint + typecheck + depcruise + vitest + build + checkJs 基线 + 体积闸;`smoke` 跑无头浏览器冒烟、场景截图比对、**移动端渲染 6 项(iPhone 12 仿真,2026-11-11 审计补上)**与**非阻断通关探针**(b612-journey,失败只告警)。`build-and-test` 作业不装 Chromium,故浏览器类门禁都在 `smoke` 作业。
 - **部署后**:`node scripts/probe/debug-browser.js https://cloudbear.cloud/ 15` 确认无 pageerror。**后台凭据/SW 这批改动上线后额外必做**:线上跑 `sw-admin-bypass-probe`(14)与 `admin-credential-hygiene-probe`(24),确认 `.env` 已设 `TOKEN`(未设且 `NODE_ENV=production` 会让进程拒绝启动),并考虑把 `TOKEN_QUERY=0` 打开。
+- **生产环境现状(2026-10-11 已配置)**:`.env` 里除 `TOKEN` 外已加 **`NODE_ENV=production`**(启用启动期 TOKEN fail-fast)与 **`TOKEN_QUERY=0`**(公网禁 query 传 token;后台引导仍可用 `?token=`,API 走会话 Cookie 或 `x-token`)。改这两项务必**先确认 `TOKEN` 在**——顺序反了 `pm2 restart` 后进程会拒绝启动。`.env` 改动属部署盲区,备份写 `/opt/gallery-backups/env-<时间戳>`(绝不写 web root)。
+- **web root 卫生**:历史 29 个 `*.bak*`(含 `server.js.bak-*`、`gate_data.json.bak-*` 访客数据、104MB `photos.bak.tgz`、11 个点开头的)已全部移入 `/opt/gallery-backups/webroot-bak-quarantine-20261011/`,根级零残留;新备份由 `backend-sync.sh` 直接写到 web root 外。**建议**:Cloudflare 边缘可能仍缓存这些 URL(旧响应曾带 `public,max-age=86400`),Dashboard→缓存→Purge Everything(R2 令牌无 purge 权限,需你手动)。
+- **数据保留期(新增)**:`lib/retention.js` 单一源,启动跑一次 + 每天一次。紧急闸 `RETENTION_DISABLED=1`(整体停用)、`RETENTION_DELETE_APPLICANTS=1`(**默认关**:开了才会真删"标记满 90 天 ∧ 未认领 ∧ 名下无资产 ∧ 不在黑名单"的老访客档案;默认只打 `expiredAt` 标记)。后台可接「清理预览」(`previewSweep()` 不落盘)。**2026-11-11 审计 C2 新增**:TTS 合成缓存 `.tts-cache/*.mp3` 按文件修改时间老化,保留期 `RETENTION_DAYS.ttsCache=90` 天(超期自动清,客户端另有 R2 镜像兜底,不丢内容);测试可用 `TTS_CACHE_DIR` 重定向缓存目录。
+- **AI 用量**:后台新增「✦ AI 用量」tab(近 14 天 × 5 类能力的调用数/成功率/平均耗时/token/通道命中 + 最近 50 条),只读、不记任何台词或 prompt 原文。
+- **R2 待发队列(新增运维面)**:媒体上传/删除先记 `.r2-outbox.json` 台账(公网读不到、不进 SQLite),失败按 30s→2m→10m→1h→6h 重试到成功,重启接得上。**看有多少待办/最老积压**:`cd /opt/gallery && node -e "const s=require('./lib/r2outbox').outboxStats();console.log({pending:s.pending,oldestAgeMin:Math.round(s.oldestAgeMs/60000),nextDueInMs:s.nextDueInMs,totals:s.totals,transport:s.transport})"`。**紧急停台账**:`R2_OUTBOX_DISABLE=1`(只关台账,单次同步照旧)。**台账满 2000 条会淘汰最旧并告警**——源站文件始终权威,被淘汰的对象需人工补推(`node scripts/r2-upload-models-rest.cjs <路径>` 或后台重传)。**R2 与源站不一致时先看台账再看 `r2Stats()`**:前者是对象层账、后者是传输层计数。
 - **排障**:URL 加 `?shaderdebug` 恢复着色器同步诊断;`?storyreset` 重走 B612 剧情链。

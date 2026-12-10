@@ -11,8 +11,10 @@ import * as THREE from 'three';
 import { ctx } from '../ctx.js';
 import { tt, whoSpk } from '../shared/story-text.mjs';
 import { SCENE8_BUSINESS, SCENE8_LAMP, SCENE9_GEO } from '../shared/story-text.mjs';
-import { PLANETS } from '../shared/planet-logic.mjs';
+import { PLANETS, PICK_RADIUS, DOOR_RADIUS } from '../shared/planet-logic.mjs';
 import { Z } from '../shared/z-layers.mjs';
+import { createBeaconKeeper, pulseBeacon } from '../shared/beacon-manager.js';
+import { createVisitClock } from '../shared/visit-timers.mjs';
 import { setLampLit } from './planet-props.js';
 
 const STAGES = {
@@ -31,7 +33,7 @@ const PICKUP_TOAST = {
 };
 
 // —— 每颗星的状态(换星即复位未完成的那颗) ——
-const st = {}; // world → { arrival, pickupArmed, starTaken, done, doorArmed, beacon, doorBeacon, figure }
+const st = {}; // world → { arrival, pickupArmed, starTaken, done, doorArmed, figure }(光柱信标改由 keepers 记账)
 function S(world) {
   return (st[world] = st[world] || {});
 }
@@ -47,79 +49,86 @@ function obj(world, name) {
 }
 
 // —— 台词队列(与 scene7-vanity 同规:lock 互斥 + spent 幂等 + 心跳守护) ——
-let speakTimer = null;
-function speakSeq(seq, i, done) {
-  if (i >= seq.length) {
-    if (done) done();
-    return;
-  }
-  const item = seq[i];
-  let spent = false;
-  const finish = function () {
-    if (spent) return;
-    spent = true;
-    clearTimeout(speakTimer);
-    speakSeq(seq, i + 1, done);
+//
+// 每次"进入这颗星"是一条**世代**(2026-10-17 外部审计 C4)。原来只有 `activeWorld !== home` 这一道闸,
+// 它挡得住"台词漏白到新场景",挡不住**同世界快返**:离开再走回来,那句话照样成立 ——
+// 而离场时 `s.arrival` 被复位、重进又 `begin()` 一次 ⇒ 上一世的心跳与新世那一条同时在讲,
+// 同一段 chainA 播两遍。机制与三条契约在 `shared/visit-timers.mjs`(单测钉死,不靠字符串)。
+// 顺带:旧版这里是一只模块级 `speakTimer`,三颗星共用 ⇒ A 星的心跳会被 B 星的 finish 摘掉
+// (形态同 2026-10-14 PR2 在 hot.js 抓到的那只单槽缺陷)。计时器现在归世代所有,bump 一并掐掉。
+const visits = createVisitClock((w) => (ctx.scene.activeWorld || '') === w);
+// M-03:心跳守护只看 `dialogOpen() === false`,而离开这颗星时 cancelWorld 关对话框同样满足它
+// ⇒ 老写法会把下一句弹在新场景里(链子还顺带推进章节)。世代判定把这层一并堵死。
+function speakSeq(seq, i, done, home) {
+  const gen = visits.gen(home);
+  let beat = null; // 先声明再赋值:openDialog 若同步回调 onDone,直接引用 const beat 会撞 TDZ
+  const advance = () => {
+    if (!visits.alive(home, gen)) return;
+    if (i >= seq.length) {
+      if (done) done();
+      return;
+    }
+    const item = seq[i];
+    let spent = false;
+    const finish = function () {
+      if (spent) return;
+      spent = true;
+      visits.cancel(home, beat); // 同 earth-day:摘本世代的心跳要走 cancel,否则 pending 虚高(裸 clearTimeout 不摘集合)
+      i++;
+      advance();
+    };
+    const hold = Math.max(4600, ((item.en || '').length * 65) | 0);
+    ctx.openDialog({
+      speaker: tt(item.who),
+      speakerType: whoSpk(item.who),
+      lines: [tt(item)],
+      autoHide: hold,
+      lock: true,
+      onDone: finish,
+    });
+    beat = visits.later(
+      home,
+      gen,
+      function () {
+        if (!ctx.ui.dialogOpen || !ctx.ui.dialogOpen()) finish();
+      },
+      hold + 2600
+    );
   };
-  const hold = Math.max(4600, ((item.en || '').length * 65) | 0);
-  ctx.openDialog({
-    speaker: tt(item.who),
-    speakerType: whoSpk(item.who),
-    lines: [tt(item)],
-    autoHide: hold,
-    lock: true,
-    onDone: finish,
-  });
-  clearTimeout(speakTimer);
-  speakTimer = setTimeout(function () {
-    if (!ctx.ui.dialogOpen || !ctx.ui.dialogOpen()) finish();
-  }, hold + 2600);
+  advance();
 }
 
-// —— 光柱信标(零 PointLight:MeshBasicMaterial,fog:false) ——
-function makeBeacon(x, y, z, h, r, opacity) {
-  const m = new THREE.Mesh(
-    new THREE.CylinderGeometry(r * 0.55, r, h, 10, 1, true),
-    new THREE.MeshBasicMaterial({
-      color: 0xffd9a0,
-      transparent: true,
-      opacity,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-      fog: false,
-    })
-  );
-  m.position.set(x, y + h / 2, z);
-  m.userData.baseOpacity = opacity;
-  m.name = 'storyBeacon';
-  return m;
+// —— 光柱信标:几何/材质/拆/呼吸都在 shared/beacon-manager.js(零 PointLight 铁律在那儿唯一表达)。
+// 这里三颗星共用同一套流程,所以 keeper 按世界名分格,槽位仍叫 beacon / doorBeacon(状态字段旧名)。
+const keepers = new Map(); // world → keeper
+function beaconKeeper(world) {
+  let k = keepers.get(world);
+  if (!k) {
+    k = createBeaconKeeper(() => worldScene(world));
+    keepers.set(world, k);
+  }
+  return k;
 }
 function dropBeacon(world, key) {
-  const s = S(world);
-  const b = s[key];
-  if (!b) return;
-  b.parent && b.parent.remove(b);
-  b.geometry.dispose();
-  b.material.dispose();
-  s[key] = null;
+  const k = keepers.get(world);
+  return k ? k.remove(key) : false;
 }
 function armBeacon(world, key, objName, h) {
-  const s = S(world);
-  if (s[key]) return;
-  const sc = worldScene(world);
+  const k = beaconKeeper(world);
+  if (k.has(key)) return;
   const o = obj(world, objName);
-  if (!sc || !o) return;
+  if (!o) return;
   // 星屑/石环都挂在岛组下(独立世界岛心为原点);岛顶高度 = 星屑 y - 1.15(planets.js buildIsland)
   const top = (obj(world, 'sproutMote')?.position.y || 1.15) - 1.15;
-  s[key] = makeBeacon(
-    o.position.x,
-    top + 0.1,
-    o.position.z,
+  k.arm(key, {
+    x: o.position.x,
+    z: o.position.z,
+    baseY: top + 0.1,
     h,
-    0.42,
-    key === 'beacon' ? 0.3 : 0.26
-  );
-  sc.add(s[key]);
+    r: 0.42,
+    opacity: key === 'beacon' ? 0.3 : 0.26,
+    name: 'storyBeacon',
+  });
 }
 
 // —— 纸剪影:回忆里的大人(画布画,Sprite 永远面向镜头) ——
@@ -295,6 +304,7 @@ const STAR_SPOTS = [
 ];
 function businessGame(world, done) {
   const g = SCENE8_BUSINESS.game;
+  const gen = visits.gen(world); // 本世的号:完成延时只在这一世里有效
   const el = openPanel(g.title, g.hint);
   const sky = div('pg-sky', el);
   const sum = div('pg-sum', el);
@@ -325,10 +335,15 @@ function businessGame(world, done) {
       window.__late[world] = 'game:' + got;
       if (got === STAR_SPOTS.length) {
         sum.textContent = tt(g.done) + ' · ' + total.toLocaleString('en-US') + ' 🔒';
-        setTimeout(() => {
-          closePanel();
-          done();
-        }, 1800);
+        visits.later(
+          world,
+          gen,
+          () => {
+            closePanel();
+            done();
+          },
+          1800
+        );
       }
     };
     sky.appendChild(b);
@@ -338,6 +353,7 @@ function businessGame(world, done) {
 // —— 329 陪点灯人点灯:2.4 秒一个白天/黑夜;天黑点灯、天亮熄灯,跟上六次 ——
 function lampGame(world, done) {
   const g = SCENE8_LAMP.game;
+  const gen = visits.gen(world);
   const el = openPanel(g.title, g.hint);
   const sky = div('pg-sky', el);
   const phaseEl = div('pg-phase', sky);
@@ -350,6 +366,12 @@ function lampGame(world, done) {
   el.appendChild(btn);
   const head = obj(world, 'lampHead');
   if (head) head.userData.manual = true;
+  // 路灯控制权的**唯一**归还路径。旧写法只在"亲手跟上六次"那条通关分支里置回 false,
+  // 中途离开这颗星就永久残留 true ⇒ 点灯人自己的开熄灯行为被接管(他不再跟着天亮天黑动)。
+  if (head)
+    visits.onLeave(world, gen, () => {
+      head.userData.manual = false;
+    });
   let night = false,
     lit = false,
     good = 0,
@@ -389,16 +411,24 @@ function lampGame(world, done) {
     paint();
     if (good >= NEED) {
       finished = true;
-      clearInterval(timer);
-      setTimeout(() => {
-        if (head) head.userData.manual = false;
-        closePanel();
-        done();
-      }, 1400);
+      visits.cancel(world, timer); // 通关了:这一轮的循环当场收回(走 cancel,不是裸 clearInterval)
+      visits.later(
+        world,
+        gen,
+        () => {
+          if (head) head.userData.manual = false;
+          closePanel();
+          done();
+        },
+        1400
+      );
     }
   };
   const flip = () => {
-    if (finished || !gameEl) return clearInterval(timer);
+    // 判活看**本轮那块面板**还在不在 DOM 里,不是看模块级的全局 `gameEl`:
+    // 旧写法离开再重进时 `gameEl` 已经被新面板重新赋值 ⇒ 这个 interval 永远停不下来,
+    // 和新那一轮的 flip 一起 paint、一起 setLampLit(head) ⇒ 路灯双频乱闪、玩家跟不上(2026-10-17 C4)。
+    if (finished || !el.isConnected) return visits.cancel(world, timer); // 这块面板已经不在 DOM 里 ⇒ 本轮循环收回
     if (ctx.ui.dialogOpen?.()) return; // 对白中天不动
     night = !night;
     answered = false; // 每个白天/黑夜各算一次,要亲手按
@@ -406,13 +436,14 @@ function lampGame(world, done) {
     paint();
   };
   paint();
-  const timer = setInterval(flip, 2400);
+  const timer = visits.every(world, gen, flip, 2400);
   flip();
 }
 
 // —— 330 给地理学家讲 B612:火山都记下;讲到花,他不录,接「朝生暮死」 ——
 function geoGame(world, done) {
   const g = SCENE9_GEO.game;
+  const gen = visits.gen(world);
   const el = openPanel(g.title, g.hint);
   const list = document.createElement('ul');
   list.className = 'pg-ledger';
@@ -437,15 +468,20 @@ function geoGame(world, done) {
       window.__late[world] = 'game:' + (g.items.length - left);
       const next = () => {
         if (left > 0) return;
-        setTimeout(() => {
-          closePanel();
-          done();
-        }, 1200);
+        visits.later(
+          world,
+          gen,
+          () => {
+            closePanel();
+            done();
+          },
+          1200
+        );
       };
       if (it.ok) next();
       else {
         window.__late[world] = 'flower';
-        speakSeq(SCENE9_GEO.flower, 0, next);
+        speakSeq(SCENE9_GEO.flower, 0, next, world);
       }
     };
   });
@@ -455,26 +491,41 @@ function geoGame(world, done) {
 function begin(world) {
   const cfg = STAGES[world];
   const s = S(world);
+  const gen = visits.gen(world); // 本次进入的世代号
   placeFigure(world, cfg.figure);
   window.__late[world] = 'chainA';
-  setTimeout(function () {
-    if (ctx.scene.activeWorld !== world) return;
-    speakSeq(cfg.text.chainA, 0, function () {
-      if (ctx.scene.activeWorld !== world) return;
-      window.__late[world] = 'game';
-      cfg.game(world, function () {
-        if (ctx.scene.activeWorld !== world) return;
-        window.__late[world] = 'chainB';
-        speakSeq(cfg.text.chainB, 0, function () {
-          window.__late[world] = 'pickup';
-          s.pickupArmed = true;
-          ctx.ui.journey?.clearGoal?.('late-planets'); // 罗盘改指星屑(planets.js 目标解析的兜底)
-          armBeacon(world, 'beacon', 'sproutMote', 3.0);
-          ctx.ui.modeToast?.(tt(PICKUP_TOAST), 6000);
-        });
-      });
-    });
-  }, 1400);
+  visits.later(
+    world,
+    gen,
+    function () {
+      speakSeq(
+        cfg.text.chainA,
+        0,
+        function () {
+          if (ctx.scene.activeWorld !== world) return;
+          window.__late[world] = 'game';
+          cfg.game(world, function () {
+            if (ctx.scene.activeWorld !== world) return;
+            window.__late[world] = 'chainB';
+            speakSeq(
+              cfg.text.chainB,
+              0,
+              function () {
+                window.__late[world] = 'pickup';
+                s.pickupArmed = true;
+                ctx.ui.journey?.clearGoal?.('late-planets'); // 罗盘改指星屑(planets.js 目标解析的兜底)
+                armBeacon(world, 'beacon', 'sproutMote', 3.0);
+                ctx.ui.modeToast?.(tt(PICKUP_TOAST), 6000);
+              },
+              world
+            );
+          });
+        },
+        world
+      );
+    },
+    1400
+  );
 }
 function pick(world) {
   const cfg = STAGES[world];
@@ -489,10 +540,15 @@ function pick(world) {
   ctx.kunlun.setChapter && ctx.kunlun.setChapter(cfg.idx + 1);
   ctx.ui.journey?.clearGoal?.('late-planets');
   window.__late[world] = 'done';
-  setTimeout(function () {
-    ctx.ui.modeToast?.(tt(DONE_TOAST[world]));
-    armBeacon(world, 'doorBeacon', 'sproutDoor', 3.4);
-  }, 1600);
+  visits.later(
+    world,
+    visits.gen(world),
+    function () {
+      ctx.ui.modeToast?.(tt(DONE_TOAST[world]));
+      armBeacon(world, 'doorBeacon', 'sproutDoor', 3.4);
+    },
+    1600
+  );
   if (ctx.ui.voyage) ctx.ui.voyage.offer(3600);
 }
 function near(world, name, r2) {
@@ -511,13 +567,16 @@ ctx.onTick(function latePlanetsTick() {
   const active = ctx.scene.activeWorld || '';
   if (prevWorld !== active && STAGES[prevWorld]) {
     const s = S(prevWorld);
+    // **离开这颗星 = 换一世**:掐掉它所有还在飞的计时器并跑 teardown(交还路灯控制权)。
+    // 无条件做,不管这颗星是否已完成 —— 已完成那颗也可能有上一世的尾巴(如 pick 的 1600ms toast)。
+    // 旧写法只有 `clearTimeout(speakTimer)` 一只全局槽,既管不了玩法内部的计时器,也会误摘别的星的心跳。
+    visits.bump(prevWorld);
     if (!s.done) {
       // 中途离开:下次进来从头讲(短场,不存档)
       s.arrival = false;
       s.pickupArmed = false;
       dropBeacon(prevWorld, 'beacon');
       closePanel();
-      clearTimeout(speakTimer);
     }
     dropBeacon(prevWorld, 'doorBeacon');
     chapterCached = -1;
@@ -527,14 +586,10 @@ ctx.onTick(function latePlanetsTick() {
   if (!cfg) return;
   const s = S(active);
   const t = Date.now() * 0.001;
-  for (const k of ['beacon', 'doorBeacon']) {
-    const b = s[k];
-    if (!b) continue;
-    b.rotation.y += 0.004;
-    b.material.opacity = b.userData.baseOpacity * (0.8 + Math.sin(t * 1.9) * 0.25);
-  }
+  const kb = keepers.get(active);
+  if (kb) for (const key of kb.keys()) pulseBeacon(kb.get(key), t);
   // 回程石环(章节完成后常驻):走进 3m → 回 B612(与 325~327 同规)
-  if (s.doorArmed && near(active, 'sproutDoor', 9)) {
+  if (s.doorArmed && near(active, 'sproutDoor', DOOR_RADIUS * DOOR_RADIUS)) {
     s.doorArmed = false;
     dropBeacon(active, 'doorBeacon');
     const wm = ctx.scene.worldManager;
@@ -565,7 +620,7 @@ ctx.onTick(function latePlanetsTick() {
   }
   if (chapterCached < cfg.idx) return; // 前一颗还没走完(导航与旅途卡不会送人来,双保险)
   if (s.pickupArmed && !s.starTaken) {
-    if (near(active, 'sproutMote', 9)) pick(active);
+    if (near(active, 'sproutMote', PICK_RADIUS * PICK_RADIUS)) pick(active);
     return;
   }
   if (s.arrival) return;
@@ -583,5 +638,9 @@ ctx.onTick(function latePlanetsTick() {
 
 // 探针钩子(只读 + 测试用跳步)
 window.__latePlanets = {
-  state: (w) => Object.assign({ stage: window.__late[w] }, S(w)),
+  state: (w) =>
+    Object.assign(
+      { stage: window.__late[w], gen: visits.gen(w), pending: visits.pending(w) },
+      S(w)
+    ),
 };

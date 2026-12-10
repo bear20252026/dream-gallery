@@ -8,11 +8,14 @@ const { cam, rnd, bounds, jT, jB, onC3D, zoomOut, OL, OR, OT, OBE, OBR, IL, IR, 
 import { mapCanvas, bUnmap, isBig, toggleBig, drawMap } from './minimap.js';
 import { tt } from '../shared/story-text.mjs';
 import { i18nText, i18nAttr } from '../ui/i18n-dom.js'; // 界面文字中英切换(2026-10-03)
+import { isZoomed } from '../gallery/painting-zoom.js'; // L2:放大状态只经显式接口读,不碰总线
 
 // ===================== 移动状态机(2026-08-01) =====================
 import { StateMachine } from '../player/StateMachine.js';
 import { IdleState } from '../player/states/PlayerStates.js';
 import { resolveMove } from './collision-resolve.js'; // 2026-08-31 水平碰撞解析(子步进+滑行,纯函数)
+import { createAvatarFigure } from './avatar-figure.js'; // 2026-11-12 角色:带关节、比例正常的小人
+import { createGaitState, stepGait, gaitPose } from '../shared/avatar-gait.mjs'; // 程序化步态(纯逻辑)
 const playerSM = new StateMachine();
 ctx.player.playerSM = playerSM; // 供外部查询当前状态(2026-09-18 收编登记册)
 
@@ -20,7 +23,12 @@ ctx.player.playerSM = playerSM; // 供外部查询当前状态(2026-09-18 收编
 // 出生点(2026-09-07 主人定:迁至坠机残骸旁——石门南侧沙漠洼地,残骸与王子出场见 gallery/crash-site.js)
 // X -5.5 / Z 72.8,面朝残骸与小王子落点(西北);pitch 0.85=仰面朝天醒来(crash-site.js 1.8s 缓缓回正)
 // 改这一个常量即同时生效:①首次出生 ②跌出世界兜底 ③⌂ 一键回家
-const SPAWN = { x: -3.5, z: 70.5, yaw: (135 * Math.PI) / 180, pitch: 0.85 };
+// 2026-11-13 首屏构图:yaw 166° 面朝画廊拱门与牌子同框(建筑中心 (0,8)),
+// 替代原先 135° 的空白沙地朝向;pitch 0.85 仰面醒来不变。
+// 2026-11-16 主人报「出生点被困在飞机中」:锦鲤飞船(scale .55)视觉包络约 37m 长,
+// 远大于碰撞盒;旧点(-3.5,70.5)与(-2,69)都埋进鲤身。移到包络东侧开阔地(10,70),
+// 垂距≥15m,朝向不变(166° 面画廊)。
+const SPAWN = { x: 10, z: 70, yaw: (166 * Math.PI) / 180, pitch: 0.85 };
 const pl = {
   p: new THREE.Vector3(SPAWN.x, EYE_HEIGHT, SPAWN.z), // 出生眼高(首帧 tickPhysics 会按地形校正)
   y: SPAWN.yaw,
@@ -30,32 +38,36 @@ const pl = {
   onGround: true,
   gliding: false,
   glideEnergy: 5,
+  // 太空那一套键输入(非主世界由 tickPhysics 写:player.js:152-160,消费方 planets.js:774-819)。
+  // 给初值是为了让"这四个字段存在"从第一帧就成立 —— 以前它们要等第一次按键才凭空出现,
+  // 主世界里读到的是 undefined(值上等价:false/> 0 不成立,但类型上是另一回事)。
+  boostT: 0,
+  boostDownT: 0,
+  spaceUp: false,
+  spaceDown: false,
 };
 cam.position.copy(pl.p);
 cam.rotation.y = pl.y;
 cam.rotation.x = pl.pi;
 // 视角模式:0=第一人称,1=第三人称(按 V 切换)
 ctx.player.viewMode = 0;
-// 第三人称下显示的玩家小人(胶囊身+球头,第一人称时隐藏)
+// 建筑/媒体通行证默认放行(2026-11-14 修断链)。
+// 病原先这行默认值写在 gate/quizgate.js:35,而答题门已随旧昆仑线搁置(legacy.mjs)⇒
+// 小王子线里 quizPassed 永远是初值 false,连带把**室内图片纹理**永久挂起
+// (scene.js:131 的答题门禁),星星画廊的画作因此全是空白占位板。
+// 通行证语义属玩家域,与旧玩法无关,故默认值归位到这里;答题门若加载仍会按服务端状态覆盖。
+if (ctx.player.quizPassed === undefined) ctx.player.quizPassed = true;
+// 第三人称下显示的玩家小人(第一人称时隐藏)。
+// 2026-11-12 角色重做:原先是「胶囊身 + 球头 + 鼻尖」三件融合体 ——
+// 头半径 0.22 对身体半径 0.28 几乎一样宽(比例怪),且没有四肢无从摆动(动作僵)。
+// 现改为 avatar-figure.js 的带关节小人:1.7m 身高、头肩比 1:1.6、四肢两段式可摆。
+// avatar 仍是**一个 Group**(场景管理器要在世界间整体 reparent,holder 语义不能破)。
 const avatar = new THREE.Group();
-const bodyMat = new THREE.MeshStandardMaterial({ color: '#ffb6c8', roughness: 0.6 });
-const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.7, 6, 12), bodyMat);
-body.position.y = 0.75;
-avatar.add(body);
-const head = new THREE.Mesh(
-  new THREE.SphereGeometry(0.22, 16, 12),
-  new THREE.MeshStandardMaterial({ color: '#ffe8f0', roughness: 0.5 })
-);
-head.position.y = 1.45;
-avatar.add(head);
-// 面向指示(鼻尖)
-const nose = new THREE.Mesh(
-  new THREE.ConeGeometry(0.06, 0.16, 8),
-  new THREE.MeshStandardMaterial({ color: '#ff6b8a' })
-);
-nose.rotation.x = Math.PI / 2;
-nose.position.set(0, 1.45, -0.24);
-avatar.add(nose);
+const figure = createAvatarFigure();
+avatar.add(figure.root);
+// 步态状态与上一帧位置(算本帧位移用;位移驱动相位 ⇒ 脚不打滑)
+const gait = createGaitState();
+const _prevPos = new THREE.Vector3().copy(pl.p);
 avatar.visible = false;
 // (avatar 加入场景在 scene 引用可用后立即执行)
 if (ctx.scene.s) ctx.scene.s.add(avatar);
@@ -143,7 +155,10 @@ let jumpHold = false,
 let descendHold = false,
   descendPressed = false;
 function tickPhysics(dt) {
-  ctx._jumpHold = jumpHold; // 暴露给状态机(ctx.player 被 aliasNS 冻结,不能加属性)
+  // K1(2026-11-18):原写 ctx._jumpHold 是死写点(全仓零读者),而状态机读的是
+  // ctx.player.jumpHold(白名单正门早有位)——恒 undefined ⇒ GlidingState 转移从未触发。
+  // 归位正门:物理权威仍是 player-physics 纯函数,状态机由此获得真实输入(动画/查询轨)。
+  ctx.player.jumpHold = jumpHold;
   // 多世界切割(2026-09-06):非主世界零重力零碰撞——主世界物理整套短路。
   // 跳跃键转交太空:按下瞬间 boostT 爆发(跳跃感),按住 spaceUp 持续上升,
   // 由 planets.js 太空移动分支消费。此前重力先拉、太空再清零,上升有下坠感。
@@ -294,7 +309,7 @@ let mDg = false,
   cDY = 0,
   cT = 0;
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && ctx.gallery.zG) zoomOut();
+  if (e.key === 'Escape' && isZoomed()) zoomOut();
 });
 // 鼠标拖拽旋转视角:第一人称转玩家朝向,第三人称环绕角色(不转角色)
 document.addEventListener('mousemove', (e) => {
@@ -672,7 +687,41 @@ homeBtn.addEventListener('click', (e) => {
 });
 document.body.appendChild(homeBtn);
 
-Object.assign(ctx.player, { pl, jD, ks, mv, drawMap, tickPhysics });
+// ===================== 角色步态驱动(2026-11-12 角色:治「动作僵」) =====================
+// 由主循环在写完 avatar 位置/朝向后调用(loop-manager 第三人称分支)。
+// 为什么不在这里自己 onTick:位置与朝向的权威在主循环(它算 footY 与 _modelYaw),
+// 步态必须用**同一帧**的位移与转角,否则会与身体错开一帧、看着发抖。
+let _lastYaw = pl.y;
+/**
+ * 推进并应用小人步态。
+ * @param {number} dt 帧间隔(秒)
+ * @param {number} modelYaw 本帧角色朝向(弧度,主循环的 _modelYaw)
+ */
+function tickAvatarGait(dt, modelYaw) {
+  // 本帧水平位移:只算 xz(垂直由重力管,不能混进步频)
+  const dx = pl.p.x - _prevPos.x,
+    dz = pl.p.z - _prevPos.z;
+  const travel = Math.hypot(dx, dz);
+  _prevPos.set(pl.p.x, pl.p.y, pl.p.z);
+  const safeDt = Math.max(dt, 1e-4);
+  // 转角速度取最短弧,避免 ±π 处跳变导致侧倾猛甩
+  let dYaw = (modelYaw ?? _lastYaw) - _lastYaw;
+  while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+  while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+  _lastYaw = modelYaw ?? _lastYaw;
+  stepGait(gait, {
+    travel,
+    speed: travel / safeDt,
+    turnRate: dYaw / safeDt,
+    dt,
+    airborne: !pl.onGround,
+    gliding: pl.gliding,
+  });
+  figure.apply(gaitPose(gait, { airborne: !pl.onGround, gliding: pl.gliding }));
+}
+// 起伏偏移由主循环叠加到 footY(见 loop-manager):这里只把数值放进 userData,
+// 不直接写 avatar.position.y —— 脚底贴地的权威仍是主循环。
+Object.assign(ctx.player, { pl, jD, ks, mv, drawMap, tickPhysics, tickAvatarGait });
 ctx.kunlun.fadeTeleport = fadeTeleport;
 
 // B612灵鉴:行走氛围——「山记得你的每一步。」(已进展厅后,每 4 分钟至多浮现一次)

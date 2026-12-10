@@ -1,7 +1,9 @@
 // admin.js — 后台脚本(2026-09-24 自 admin.html 内联抽出;2026-10-09 审查 P2 切分为四模块)
 // 本体保留:共享可变状态 DATA/RANGE/CAL_DATE + 数据/访客/预警/统计/历史/答题/文件/展示/大屏/杂项
 // (这些分区横跨读写 DATA 且互相成环,第一阶段不动);报错/一念墙/TTS→admin-tabs.js,
-// 协议文档→admin-docs.js,在线对话→admin-chat.js,共享工具→admin-core.js。
+// 协议文档→admin-docs.js,在线对话→admin-chat.js,AI 用量统计→admin-ai.js,共享工具→admin-core.js。
+// AI 用量 tab 的 markup 由 admin-ai.js 运行时注入(admin.html 本次未改):新增 tab 若走注入,
+// 必须同时在这里的 panels 清单与 switchTab 的 loadFn 分支登记,否则点 tab 不显示/不加载。
 // ⚠️ 兼容关键:markup 与 innerHTML 模板里的内联 onclick 依赖全局函数
 //   → 文件末尾统一 Object.assign(window, {...}) 兜底,勿删;模板里引用的名字必须存活于此。
 
@@ -22,9 +24,14 @@ import {
   brandIcon,
   brandShow,
 } from './admin-core.js';
+// 类型化取用(第十刀·批次2):`.tab` 在 admin.html 里是 <div>(dataset 挂在 HTMLElement 上,
+// 而 `querySelectorAll` 交回来的是 Element ⇒ 原来报 1 条),#appSearch 是 <input>(`.value` 同理)。
+// `?.value` 与原来那句 `(($('appSearch') || {}).value || '')` 逐字等价:元素不在场都得 undefined,再 `|| ''` 兜住。
+import { byIdInput, qsaEl } from '../shared/dom-typed.js';
 import { loadErrors } from './admin-tabs.js';
 import { loadDocs } from './admin-docs.js';
 import { startChat, stopChatLive, chatSelect, chatSend } from './admin-chat.js';
+import { loadAiUsage } from './admin-ai.js';
 
 import { DATA, RANGE, CAL_DATE, setData } from './admin-state.js';
 import { renderStats, setRange, calDay, calMonth, calReset } from './admin-stats.js';
@@ -61,13 +68,14 @@ function switchTab(t) {
     'docs',
     'errors',
     'ttsstats',
+    'ai',
     'chat',
   ];
   for (var i = 0; i < panels.length; i++) {
     var p = $('tab-' + panels[i]);
     if (p) p.style.display = panels[i] === t ? '' : 'none';
   }
-  document.querySelectorAll('.tab').forEach(function (e) {
+  qsaEl(document, '.tab').forEach(function (e) {
     e.classList.toggle('active', e.dataset.tab === t);
   });
   if (t !== 'chat') stopChatLive();
@@ -78,6 +86,7 @@ function switchTab(t) {
   else if (t === 'docs') loadFn = loadDocs;
   else if (t === 'chat') loadFn = startChat;
   else if (t === 'errors') loadFn = loadErrors;
+  else if (t === 'ai') loadFn = loadAiUsage;
   if (loadFn) setTimeout(loadFn, 200);
 }
 // ---------- 数据 ----------
@@ -291,7 +300,7 @@ function renderApprove() {
 function renderApproved(pre) {
   const A = DATA.applicants || [];
   const approved = pre || A.filter((a) => a.status === 'approved');
-  const q = (($('appSearch') || {}).value || '').trim().toLowerCase();
+  const q = (byIdInput('appSearch')?.value || '').trim().toLowerCase();
   let list = approved;
   if (q)
     list = approved.filter(
@@ -502,6 +511,7 @@ Object.assign(window, {
   editNote,
   exportPdf,
   kickAsk,
+  loadAiUsage,
   presetLink,
   pv,
   pvUrl,

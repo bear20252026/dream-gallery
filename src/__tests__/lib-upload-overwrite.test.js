@@ -10,12 +10,20 @@
 // r2sync 在 files-upload 加载前打 require.cache 补丁 ⇒ 断言零真网络请求。
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { Readable, Writable } from 'node:stream';
 import { createRequire } from 'node:module';
 
 const nodeRequire = createRequire(import.meta.url);
+// 必须在 require 任何 lib/*.js 之前重定向:否则本套件会写仓库真实的 gate_data.json,
+// 全量 vitest 并发时与其他套件抢同一个文件的锁 → Windows 下 EPERM rename 失败、hook 超时假红。
+const dgTmpData = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'dg-updata-')), 'gate_data.json');
+process.env.GATE_DATA_FILE = dgTmpData;
+// R4(2026-11-16):本套件测的是**主人直传**的覆盖/改名链。匿名视频现在进待审队列(202),
+// 故给测试环境配 TOKEN 并在 up() 夹具带 x-token —— 与生产"主人 token 直传免审"同口径。
+process.env.TOKEN = process.env.TOKEN || 'overwrite-test-token';
 const r2syncId = nodeRequire.resolve('../../lib/r2sync.js');
 const r2PutMock = vi.fn(() => Promise.resolve(true));
 nodeRequire.cache[r2syncId] = {
@@ -28,6 +36,13 @@ nodeRequire.cache[r2syncId] = {
 
 const { ROOT, TOKEN } = nodeRequire('../../lib/config.js');
 const { gateData, deviceKey, saveGateData } = nodeRequire('../../lib/store.js');
+// 空库(全新检出/CI)时 gateData 只有 {secret,applicants,stats};生产由 lib/siteconfig.js 在加载时
+// 把 uploads/photoCaptions 建出来。本文件把 siteconfig 打桩或直接不加载它,所以必须自己播种,
+// 否则断言会依赖"恰好被别的模块顺手建了容器"这种隐式前置(2026-10-11 CI 假红的根因)。
+gateData.uploads = gateData.uploads || {};
+gateData.photoCaptions = gateData.photoCaptions || {};
+gateData.alerts = gateData.alerts || [];
+gateData.applicants = gateData.applicants || {};
 const { handleUpload, _resetChunkState } = nodeRequire('../../lib/files-upload.js');
 const { handleBigscreenUpload, BIGSCREEN_MAX_BYTES } = nodeRequire('../../lib/bigscreen.js');
 
@@ -137,6 +152,8 @@ const up = (dir, name, body, headers) => {
   const res = fakeRes();
   const req = fakeReq([body], {
     'content-length': String(Buffer.byteLength(body)),
+    // R4:本套件测主人直传覆盖链 ⇒ 默认带 token(匿名视频待审是另一条路,见 test.js R4 断言)
+    'x-token': TOKEN,
     ...(headers || {}),
   });
   handleUpload(req, res, { dir, name }, true);
@@ -421,5 +438,38 @@ describe('三十一 大屏上传上限(auth:write=管理员入口 2GB)', () => {
       ...tokenQuery,
     });
     expect(res.code).toBe(400);
+  });
+});
+
+describe('压缩队列的入队去重(2026-10-13,分片视频"空闲补转"的配套)', () => {
+  const transcode = nodeRequire('../../lib/upload/transcode.js');
+
+  // 判据只用 compressJob 的返回值,不去数 spawnCalls:队列是单工位 + 每件之间 1s 冷却,
+  // 冷却期内 compressing 仍为真,新任务只入队不 spawn ⇒ spawn 计数与时机有关,而"同名该不该被吞"与时机无关。
+  it('同名在飞/已排队时返回 false;换名字、换目录算另一件', async () => {
+    const base = uniq();
+    const movPath = path.join(VIDEOS, base + '.mov');
+    fs.writeFileSync(movPath, Buffer.alloc(2000, 0x42)); // 真存在 ⇒ 这件会真的跑到 spawn(被桩住,不收工)
+    let release = null;
+    stubSpawn((child) => {
+      release = () => child.emit('close', 1);
+    });
+    try {
+      expect(transcode.compressJob('videos', base + '.mov', () => {})).toBe(true);
+      expect(transcode.compressJob('videos', base + '.mov', () => {})).toBe(false); // 在飞或已排队 ⇒ 不再多烧一次
+      const other = base + '.second.mov'; // 文件不在盘上:轮到它时 statSync 失败即安静收工,不会 spawn
+      expect(transcode.compressJob('videos', other, () => {})).toBe(true);
+      expect(transcode.compressJob('videos', other, () => {})).toBe(false); // 这次是"已在队列里"
+      expect(transcode.compressJob('photos', base + '.mov', () => {})).toBe(true); // 换目录算另一件
+      expect(transcode.compressJob('photos', base + '.mov', () => {})).toBe(false);
+    } finally {
+      // 必须让这件收工:否则后面每条用例都排在一件永不结束的活儿后面。
+      // 它可能还在前一件的 1s 冷却里没起来,所以先等到真的 spawn 过再 emit close。
+      await waitUntil(() => !!release);
+      release();
+      await new Promise((r) => setTimeout(r, 2600)); // 队列里剩下那两件各自安静收工,不留活口给下个用例
+    }
+    // "收工后同名可以再投"这一半由上面那条既有的「同 basename 两轮压缩」用例钉着:
+    // 它第二轮重传同名 .mov 并**要求第二件真的跑起来** —— 若 done() 不清 current,那条会直接超时。
   });
 });
