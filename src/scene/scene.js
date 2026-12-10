@@ -1,12 +1,15 @@
 // scene.js — 场景/相机/渲染器初始化 + 墙壁/地板/屋顶 + 天空系统 + 灯光 + 天空时间控制
 import * as THREE from 'three';
 import { createSkyMesh, skyUniforms } from './sky-shader.js';
+import { GROUND_VERTEX, GROUND_FRAGMENT } from './scene-ground-shader.js'; // 云影地面着色器(2026-11-11 巨型文件拆分抽离)
 import { setupKintsugi } from './kintsugi.js';
 import { ctx } from '../ctx.js';
 import { createPaperTerrainMaterial, updatePaperTerrain } from './paper-floor.js'; // 山河舆图·纸质地形地板(2026-08-29)
 import { createGLTFLoader } from './gltf-loader.js'; // 婚礼拱廊外壳加载(museum.js 同款静态导入,项目验证过)
 import { LAYOUT } from './layout.mjs'; // 建筑布局尺寸唯一源(2026-09-07 P4)
+import * as MR from '../shared/mediarules.mjs'; // 可见性决策表单一源(服务端 canServeMedia 同表;此处只借主干名口径)
 import { showGlLost, watchGlContext } from '../ui/gl-lost.js'; // WebGL 失效友好提示(2026-10-03)
+import { attachStucco } from './stucco.js'; // 2026-11-13 建筑表面:灰泥颗粒(去平涂色块)
 
 const L = document.getElementById('l'),
   C = document.getElementById('c'),
@@ -77,7 +80,7 @@ function loadTexCapped(url, onErr, pos) {
   let tries = 0,
     queued = false,
     noThumb = false;
-  // 缩略图优先(gen-thumbs.js 预生成 photos/thumbs/*.webp),404 回退原图
+  // 缩略图优先(gen-thumbs.js 预生成 photos/thumbs/*.webp),取不到(404 或权限判定与原图一致而 403)回退原图
   const thumbUrl =
     /^photos\//.test(url) && !/\.webp$/i.test(url)
       ? url.replace(/\.[^.]+$/, '.webp').replace(/^photos\//, 'photos/thumbs/')
@@ -85,8 +88,21 @@ function loadTexCapped(url, onErr, pos) {
   // 本人上传媒体令牌(2026-07-27 血泪①:QQ 浏览器图片代理改用代理 UA 请求 <img>,dk 对不上 → 403 粉框;
   // 血泪②:令牌必须 attempt 内现取——loadTexCapped 常在 refreshMode 拉回 myUploadTokens 之前启动,
   //         外层一次性取值会让三次重试全部裸奔 403 → 粉框)
+  // 缩略图这一跳还得按主干名回查:gen-thumbs.js 把任意扩展名统一成 <主干>.webp,而 myUploadTokens
+  //   是按原条目名发令的。DG-SEC-003 后缩略图与原图同判可见性,不带 mt 就必然先 403 再回退原图,
+  //   图片代理(UA 漂移、只能靠 mt 认人)下等于每张图白跑一趟。
   function tok(u) {
-    const t = (ctx.mode.myUploadTokens || {})[u.split('/').pop().split('?')[0]];
+    const toks = ctx.mode.myUploadTokens || {};
+    const key = u.split('/').pop().split('?')[0];
+    let t = toks[key];
+    if (!t && u.includes('thumbs/')) {
+      const stem = MR.mediaStem(key);
+      for (const n in toks)
+        if (MR.mediaStem(n) === stem) {
+          t = toks[n];
+          break;
+        }
+    }
     return t ? u + '?mt=' + t : u;
   }
   function attempt() {
@@ -200,6 +216,8 @@ const wallMatShared = new THREE.MeshStandardMaterial({
   metalness: 0.02,
 });
 houseMats.wall.push(wallMatShared); // 房屋换色(housecolor.js)对 wall 组逐材质 setColor,单材质一次全生效
+// 2026-11-13 建筑表面:灰泥颗粒+抹刀痕,去掉「平涂色块」墙(程序化,零外部资产)
+attachStucco(wallMatShared);
 const wallSpecs = []; // {x1,z1,x2,z2,cx,cz,ang,len,hue,perim} — 装配段统一建实例
 
 function w(x1, z1, x2, z2) {
@@ -610,112 +628,8 @@ const groundUniforms = {
 };
 const groundMat = new THREE.ShaderMaterial({
   uniforms: groundUniforms,
-  vertexShader: `
-    varying vec3 vWorldPos;
-    void main(){
-      vec4 wp=modelMatrix*vec4(position,1.0);
-      vWorldPos=wp.xyz;
-      gl_Position=projectionMatrix*viewMatrix*wp;
-    }
-  `,
-  fragmentShader: `
-    precision highp float;
-    varying vec3 vWorldPos;
-    uniform float uTime;
-    uniform vec3 uSunDir;
-    uniform float uSunHeight;
-    uniform float uCloudCoverage;
-    uniform float uWindSpeed;
-    uniform vec3 uCameraPos;
-    uniform float uDetail;
-    uniform float uScale;
-    
-float hash21(vec2 p){
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-float vnoise(vec2 p){
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f*f*(3.0-2.0*f);
-  float a = hash21(i);
-  float b = hash21(i+vec2(1.0,0.0));
-  float c = hash21(i+vec2(0.0,1.0));
-  float d = hash21(i+vec2(1.0,1.0));
-  return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
-}
-float fbm(vec2 p){
-  float v = 0.0;
-  float a = 0.5;
-  mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
-  for(int i=0;i<5;i++){
-    v += a * vnoise(p);
-    p = rot * p * 2.02 + vec2(1.7, 9.2);
-    a *= 0.5;
-  }
-  return v;
-}
-float sampleCloud(vec2 uv, float time, float coverage, float wind, float detail, float scale){
-  vec2 p = uv * 0.045 / scale;
-  p += vec2(time * wind * 0.4, time * wind * 0.1);
-  vec2 q = vec2(
-    vnoise(p * 1.3 + vec2(0.0, time * 0.04)),
-    vnoise(p * 1.3 + vec2(5.2, 1.3) + vec2(time * 0.035, 0.0))
-  );
-  float base = fbm(p + q * 0.7);
-  float det = fbm(p * 3.0 + 11.3 + q * 0.4);
-  float covField = vnoise(p * 0.2 + vec2(time * 0.025, time * 0.018) + 17.3);
-  float effCov = coverage + (covField - 0.5) * 0.55;
-  effCov = clamp(effCov, 0.0, 1.0);
-  float d = base + det * detail * 0.35;
-  d = d - (1.0 - effCov) * 0.85;
-  d = smoothstep(0.0, 0.28, d);
-  return d;
-}
-
-    void main(){
-      vec3 pos=vWorldPos;
-      vec3 gColor;
-      if(uSunHeight>0.3){
-        gColor=vec3(0.93,0.94,0.96);
-      }else if(uSunHeight>0.0){
-        float f=uSunHeight/0.3;
-        gColor=mix(vec3(0.96,0.72,0.55),vec3(0.93,0.94,0.96),f);
-      }else{
-        float f=clamp(-uSunHeight/0.3,0.0,1.0);
-        gColor=mix(vec3(0.93,0.94,0.96),vec3(0.18,0.20,0.28),f);
-      }
-      vec2 grid=abs(fract(pos.xz*0.5)-0.5);
-      float gline=min(grid.x,grid.y);
-      float gfac=1.0-smoothstep(0.0,0.025,gline);
-      float dist=length(pos.xz-uCameraPos.xz);
-      float gfade=1.0-smoothstep(15.0,55.0,dist);
-      gColor=mix(gColor,gColor*0.78,gfac*gfade*0.55);
-      vec3 sunDir=normalize(uSunDir);
-      float cloudY=80.0;
-      float t=(cloudY-pos.y)/max(sunDir.y,0.04);
-      vec2 cuv=pos.xz+sunDir.xz*t;
-      float shadow=sampleCloud(cuv,uTime,uCloudCoverage,uWindSpeed,uDetail,uScale);
-      float shStrength=smoothstep(0.0,0.45,uSunHeight);
-      shadow*=shStrength*0.62;
-      gColor=mix(gColor,gColor*0.38,shadow);
-      vec3 fogCol;
-      if(uSunHeight>0.3){
-        fogCol=vec3(0.78,0.88,0.96);
-      }else if(uSunHeight>0.0){
-        float f=uSunHeight/0.3;
-        fogCol=mix(vec3(0.96,0.58,0.38),vec3(0.78,0.88,0.96),f);
-      }else{
-        float f=clamp(-uSunHeight/0.3,0.0,1.0);
-        fogCol=mix(vec3(0.78,0.88,0.96),vec3(0.07,0.09,0.16),f);
-      }
-      float fogF=smoothstep(35.0,180.0,dist);
-      gColor=mix(gColor,fogCol,fogF);
-      gColor=pow(gColor,vec3(1.0/2.2));
-      gl_FragColor=vec4(gColor,1.0);
-    }
-  `,
+  vertexShader: GROUND_VERTEX, // 抽离至 scene-ground-shader.js(2026-11-11 巨型文件拆分)
+  fragmentShader: GROUND_FRAGMENT,
 });
 
 const groundGeo = new THREE.PlaneGeometry(2000, 2000, 1, 1);

@@ -12,76 +12,109 @@
 // 漏载后果是静默的(2026-09-06「石门消失」= 漏载 planets.js),启动自检见 core/boot-check.js;
 // 后台链完成状态挂 window.__deferredWorldReady 供探针/诊断读取。
 
-import { activeModules } from '../shared/legacy.mjs';
+import { isShelved as isShelvedLegacy } from '../shared/legacy.mjs';
+import { runChain } from './world-chain.mjs';
 
-/** 核心链:进图前必须就绪(串行,阻塞揭幕) @type {Array<[string, () => Promise<unknown>]>} */
+// 每条 = { id, label, load }。**id 是身份键**(稳定、ASCII、与所加载文件同名),
+// label 只用于显示与 `__worldPhase` 字符串(那串有 6 个探针在读,措辞一字不改)。
+// 搁置规则按 id 判(shared/legacy.mjs)—— 改 label 不会静默改加载行为。
+
+/** 核心链:进图前必须就绪(串行,阻塞揭幕) @type {Array<{id:string,label:string,load:() => Promise<unknown>}>} */
 export const WORLD_MODULES = [
-  ['场景', () => import('../scene/scene.js')],
-  ['媒体', () => import('../scene/media.js')],
-  ['牌子', () => import('../gallery/signs.js')],
-  ['喷泉', () => import('../gallery/fountains.js')],
-  ['标记', () => import('../gallery/markers.js')],
-  ['链接', () => import('../gallery/links.js')],
-  ['挂画', () => import('../gallery/paintings.js')],
-  ['模式', () => import('../gallery/mode.js')],
-  ['塔楼', () => import('../gallery/dome-towers.js')],
-  ['设置', () => import('../gate/settings.js')],
-  ['上传', () => import('../gate/upload.js')],
-  ['房屋色', () => import('../gate/housecolor.js')],
-  ['温柔度', () => import('../gate/quiz.js')],
-  ['沙漠', () => import('../scene/desert.js')],
-  ['玩家', () => import('../scene/player.js')],
-  ['答题门', () => import('../gate/quizgate.js')],
-  ['远方山巅', () => import('../kunlun/peaks.js')],
-  ['灵蕴', () => import('../kunlun/spirits.js')],
-  ['星球世界', () => import('../kunlun/planets.js')],
-  ['对话', () => import('../kunlun/story-dialogs.js')],
-  ['石门', () => import('../gallery/portal.js')],
-  ['坠机点', () => import('../gallery/crash-site.js')],
-  ['画羊', () => import('../gate/scene2-draw.js')],
-  ['书页一', () => import('../gate/scene3-night.js')],
-  ['状态机', () => import('../player/states/PlayerStates.js')],
-  ['后处理', () => import('../scene/postprocessing.js')],
+  { id: 'scene', label: '场景', load: () => import('../scene/scene.js') },
+  { id: 'media', label: '媒体', load: () => import('../scene/media.js') },
+  { id: 'signs', label: '牌子', load: () => import('../gallery/signs.js') },
+  { id: 'fountains', label: '喷泉', load: () => import('../gallery/fountains.js') },
+  { id: 'markers', label: '标记', load: () => import('../gallery/markers.js') },
+  { id: 'links', label: '链接', load: () => import('../gallery/links.js') },
+  { id: 'paintings', label: '挂画', load: () => import('../gallery/paintings.js') },
+  { id: 'mode', label: '模式', load: () => import('../gallery/mode.js') },
+  { id: 'dome-towers', label: '塔楼', load: () => import('../gallery/dome-towers.js') },
+  { id: 'settings', label: '设置', load: () => import('../gate/settings.js') },
+  { id: 'upload', label: '上传', load: () => import('../gate/upload.js') },
+  { id: 'housecolor', label: '房屋色', load: () => import('../gate/housecolor.js') },
+  { id: 'quiz', label: '温柔度', load: () => import('../gate/quiz.js') },
+  { id: 'desert', label: '沙漠', load: () => import('../scene/desert.js') },
+  { id: 'player', label: '玩家', load: () => import('../scene/player.js') },
+  { id: 'quizgate', label: '答题门', load: () => import('../gate/quizgate.js') },
+  { id: 'peaks', label: '远方山巅', load: () => import('../kunlun/peaks.js') },
+  { id: 'spirits', label: '灵蕴', load: () => import('../kunlun/spirits.js') },
+  { id: 'planets', label: '星球世界', load: () => import('../kunlun/planets.js') },
+  { id: 'story-dialogs', label: '对话', load: () => import('../kunlun/story-dialogs.js') },
+  { id: 'portal', label: '石门', load: () => import('../gallery/portal.js') },
+  { id: 'crash-site', label: '坠机点', load: () => import('../gallery/crash-site.js') },
+  { id: 'scene2-draw', label: '画羊', load: () => import('../gate/scene2-draw.js') },
+  { id: 'scene3-night', label: '书页一', load: () => import('../gate/scene3-night.js') },
+  { id: 'player-states', label: '状态机', load: () => import('../player/states/PlayerStates.js') },
+  { id: 'postprocessing', label: '后处理', load: () => import('../scene/postprocessing.js') },
 ];
 
-/** 后台链:进图后不阻塞补载(远区/深剧情;保持相对顺序) @type {Array<[string, () => Promise<unknown>]>} */
+/** 后台链:进图后不阻塞补载(远区/深剧情;保持相对顺序) @type {Array<{id:string,label:string,load:() => Promise<unknown>}>} */
 export const WORLD_MODULES_DEFERRED = [
-  ['永恒厅', () => import('../kunlun/eternal.js')],
-  ['飞舟', () => import('../kunlun/ark.js')],
-  ['风铃', () => import('../kunlun/windchime.js')],
-  ['壁炉', () => import('../kunlun/fireplace.js')],
-  ['雪窗', () => import('../kunlun/snowwin.js')],
-  ['第6场国王', () => import('../kunlun/scene6-king.js')],
-  ['第7场虚荣', () => import('../kunlun/scene7-vanity.js')],
-  ['第7场酒鬼', () => import('../kunlun/scene7-tippler.js')],
-  ['第8-9场商人/点灯人/地理学家', () => import('../kunlun/late-planets.js')],
-  ['回忆层', () => import('../kunlun/scene3-memory.js')],
-  ['重置视角', () => import('../kunlun/resetview.js')],
-  ['放下', () => import('../kunlun/letgo.js')],
-  ['终章', () => import('../kunlun/finale.js')],
+  // 2026-11-14:重建为小王子叙事的「星星上的画廊」,已移出搁置名单 ⇒ 默认加载。
+  // 放在后台链首条:它注册 groundOverride/eternalKeepOut,planets.js 与 museum.js 会链式接管。
+  { id: 'eternal', label: '星星画廊', load: () => import('../kunlun/eternal.js') },
+  { id: 'ark', label: '飞舟', load: () => import('../kunlun/ark.js') },
+  { id: 'windchime', label: '风铃', load: () => import('../kunlun/windchime.js') },
+  { id: 'fireplace', label: '壁炉', load: () => import('../kunlun/fireplace.js') },
+  { id: 'snowwin', label: '雪窗', load: () => import('../kunlun/snowwin.js') },
+  { id: 'scene6-king', label: '第6场国王', load: () => import('../kunlun/scene6-king.js') },
+  { id: 'scene7-vanity', label: '第7场虚荣', load: () => import('../kunlun/scene7-vanity.js') },
+  { id: 'scene7-tippler', label: '第7场酒鬼', load: () => import('../kunlun/scene7-tippler.js') },
+  {
+    id: 'late-planets',
+    label: '第8-9场商人/点灯人/地理学家',
+    load: () => import('../kunlun/late-planets.js'),
+  },
+  { id: 'scene3-memory', label: '回忆层', load: () => import('../kunlun/scene3-memory.js') },
+  { id: 'resetview', label: '重置视角', load: () => import('../kunlun/resetview.js') },
+  { id: 'letgo', label: '放下', load: () => import('../kunlun/letgo.js') },
+  { id: 'finale', label: '终章', load: () => import('../kunlun/finale.js') },
 ];
+
+// 链的执行与结论都在 core/world-chain.mjs(可单测的纯逻辑);本文件只负责"用什么加载、结论挂到哪儿"。
+// 三条对外契约:
+//   window.__worldPhase        字符串,给探针/调试看进度(M-13 之前它是唯一读数,现在仍是,但不再是结论)
+//   window.__worldStatus       **结构化**结论 {tag,status,loaded[],failed[],skipped[]}(2026-10-14 新增)
+//   window.__deferredWorldReady 后台链的 Promise,**resolve 值就是这个结构化结论**(以前 resolve 的是 undefined)
+function setPhase(text) {
+  try {
+    window.__worldPhase = text;
+  } catch (e) {
+    /* node 下单测跑到这里没有 window */
+  }
+}
+function setStatus(res) {
+  try {
+    window.__worldStatus = res;
+  } catch (e) {
+    /* 同上 */
+  }
+}
 
 async function loadChain(list, tag, fatal) {
-  // 旧玩法(昆仑/永恒展厅/答题/塔楼)默认搁置不加载(2026-10-03),?legacy=1 恢复。见 shared/legacy.mjs
-  for (const [label, load] of activeModules(list)) {
-    try {
-      window.__worldPhase = tag + ':' + label;
-      await load();
-    } catch (e) {
-      window.__worldPhase = tag + ':失败:' + label;
+  setStatus({ tag, status: 'running', loaded: [], failed: [], skipped: [] });
+  return runChain(list, {
+    tag,
+    fatal,
+    load: (entry) => entry.load(),
+    isShelved: isShelvedLegacy,
+    onPhase: setPhase,
+    onFail: (label, e) => {
       console.error('[startWorld] ' + tag + ' ' + label + ' 加载失败:', e.message);
       if (window.__reportError)
         window.__reportError('boot', 'startWorld 模块失败: ' + label + ' ' + e.message);
-      if (fatal) throw e; // 核心链失败:由 startWorld 兜底重试
-      // 后台链失败:世界已进图,记日志后继续加载剩余模块
-    }
-  }
+    },
+  });
 }
 
 /** 串行加载核心链(阻塞揭幕) → 返回前把后台链挂到 window.__deferredWorldReady 不阻塞地跑 */
 export async function loadWorldModules() {
   await loadChain(WORLD_MODULES, '核心', true);
-  window.__deferredWorldReady = loadChain(WORLD_MODULES_DEFERRED, '后台', false).then(() => {
-    window.__worldPhase = '后台:完成';
+  window.__deferredWorldReady = loadChain(WORLD_MODULES_DEFERRED, '后台', false).then((res) => {
+    setStatus(res);
+    // 「完成」这个词以后只在真的没有失败时说;有失败就点名失败项,不再让链尾把失败洗掉。
+    setPhase(res.failed.length ? '后台:降级:' + res.failed.join(',') : '后台:完成');
+    return res;
   });
 }

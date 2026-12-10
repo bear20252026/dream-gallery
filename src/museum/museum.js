@@ -11,6 +11,7 @@ import { createGLTFLoader } from '../scene/gltf-loader.js';
 import { ctx } from '../ctx.js';
 import { hotBegin, hotEnd } from '../hot.js';
 import { goldenTeleport } from '../shared/teleport-fx.js';
+import { addGroundLayer } from '../shared/ground-resolver.js'; // 地面中央层栈(E1:运行时接管改压栈/退订)
 
 // 2026-08-31 副作用标记(vite/rolldown tree-shake 会跳过没有调用到入口函数的模块):
 // 立即调用 hotBegin 把 museum 模块注册到 hot 系统;hot 模块本身被 main.js 调用,
@@ -44,7 +45,9 @@ function showMask(name) {
   if (!maskEl) {
     maskEl = document.createElement('div');
     maskEl.style.cssText =
-      'position:fixed;inset:0;z-index:'+Z.museumOv+';background:#0d0a12;color:#ffe2c4;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:15px;letter-spacing:2px';
+      'position:fixed;inset:0;z-index:' +
+      Z.museumOv +
+      ';background:#0d0a12;color:#ffe2c4;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:15px;letter-spacing:2px';
     maskEl.innerHTML =
       '<div id="_mzName" style="font-size:22px;font-weight:700;margin-bottom:14px"></div>' +
       '<div style="width:260px;height:8px;border-radius:4px;background:rgba(255,255,255,.12);overflow:hidden"><div id="_mzBar" style="width:0%;height:100%;background:linear-gradient(90deg,#ff9a9e,#fecfef);transition:width .2s"></div></div>' +
@@ -78,7 +81,10 @@ function loadWorld(url, name) {
         // 扫描资产贴图自带烘焙光照 → 全部转 MeshBasicMaterial(unlit)+关闭雾影响,
         // 呈现 VR Tour 原貌且不受场景灯光/雾/昼夜干扰
         obj.traverse((o) => {
-          if (o.material) {
+          // traverse 回调的 o 是 Object3D(`material` 只在 Mesh 上):按网格面 cast 一次,
+          // 运行期仍靠 `material` 真值判定(非网格节点没有该成员,照旧跳过),分支不变。
+          const mesh = /** @type {THREE.Mesh} */ (o);
+          if (mesh.material) {
             const fix = (m0) => {
               // 2026-08-31 Z-up 妥协:开雾让远处 Z-up 几何延伸融进沙漠
               const basic = new THREE.MeshBasicMaterial({ fog: true });
@@ -87,7 +93,9 @@ function loadWorld(url, name) {
               basic.side = THREE.DoubleSide; // 从建筑内部观看,必须双面渲染(否则看到的是外面)
               return basic;
             };
-            o.material = Array.isArray(o.material) ? o.material.map(fix) : fix(o.material);
+            mesh.material = Array.isArray(mesh.material)
+              ? mesh.material.map(fix)
+              : fix(mesh.material);
           }
         });
         s.add(obj);
@@ -260,8 +268,9 @@ function restoreGalleryBounds() {
 }
 
 // ---------- 地面接管 ----------
-// 注意:eternal.js 在本模块之后加载,会覆盖 ctx.kunlun.groundOverride。
-// 因此接管动作在 enterHall/enterRoom 运行时执行(此时 eternal 已就绪),退出画廊时恢复。
+// 2026-11-18 E1:接管改中央层栈(ground-resolver)——enterHall/enterRoom 运行时 takeGround()
+// 压栈顶(天然盖住 eternal/planets 层,与加载序无关),退出 giveGroundBack() 只摘自己。
+// 旧"捕获 prev→裸赋值→还原 prev"模式在中间层热替后会还原过期引用,已废。
 //
 // 2026-09-01 大修(楼梯掉落根因修复):旧高度场是"假坡道(x -179~-122 沿 Z 插值 20.8→33.6)
 // + 假二层(33.6)"——射线实测证明假坡道下方视觉全是 1F 平地(玩家悬空/穿模),
@@ -340,7 +349,19 @@ function museumGround(x, z) {
   }
   return h;
 }
-let prevOverride = null;
+// E1:运行时接管改层栈注册——museumGround 压栈顶天然盖住下层(等价原裸赋值接管语义),
+// 退出 off 只摘自己;不再捕获/还原 prev(旧模式在中间层热替后还原的是过期引用)。
+let offMuseumGround = null;
+function takeGround() {
+  if (offMuseumGround) offMuseumGround(); // 防重入叠层
+  offMuseumGround = addGroundLayer(museumGround, 'museum');
+}
+function giveGroundBack() {
+  if (offMuseumGround) {
+    offMuseumGround();
+    offMuseumGround = null;
+  }
+}
 
 // ---------- 门框(发光,走近触发) ----------
 const portals = [];
@@ -409,23 +430,27 @@ ctx.onTick(function museumTick() {
 
 // ---------- 世界切换 ----------
 function teleportTo(x, z, yFace) {
-  return new Promise((resolve) => {
-    goldenTeleport(
-      () => {
-        const pl = ctx.player.pl;
-        // 2026-08-31:眼高 = 脚底 + 1.6;大堂一楼脚底 20.8(实测 sol 顶面)
-        const footY = current === 'hall' ? HALL_1F : 0;
-        pl.p.set(x, footY + 1.6, z);
-        pl.y = yFace;
-        pl.vy = 0;
-        pl.onGround = true;
-        ctx.scene.cam.position.copy(pl.p);
-        ctx.scene.cam.rotation.y = pl.y;
-        ctx.scene.cam.rotation.x = pl.pi;
-      },
-      () => resolve()
-    );
-  });
+  // resolve() 无参落地:checkJs 需要 JSDoc 提示才认"可无参调用的 resolve"(TS2810),
+  // 用 Promise<void> cast 声明兑现值就是 void,运行期构造与回调逐字不变。
+  return /** @type {Promise<void>} */ (
+    new Promise((resolve) => {
+      goldenTeleport(
+        () => {
+          const pl = ctx.player.pl;
+          // 2026-08-31:眼高 = 脚底 + 1.6;大堂一楼脚底 20.8(实测 sol 顶面)
+          const footY = current === 'hall' ? HALL_1F : 0;
+          pl.p.set(x, footY + 1.6, z);
+          pl.y = yFace;
+          pl.vy = 0;
+          pl.onGround = true;
+          ctx.scene.cam.position.copy(pl.p);
+          ctx.scene.cam.rotation.y = pl.y;
+          ctx.scene.cam.rotation.x = pl.pi;
+        },
+        () => resolve()
+      );
+    })
+  );
 }
 
 async function enterHall() {
@@ -437,8 +462,7 @@ async function enterHall() {
     obj.visible = true;
     place(obj, HALL);
     swapBounds(buildBounds(HALL));
-    prevOverride = ctx.kunlun.groundOverride; // 保存 eternal 的接管
-    ctx.kunlun.groundOverride = museumGround; // 运行时接管(此时 eternal 已加载完)
+    takeGround(); // E1:层栈压顶接管(等价原裸赋值语义,退出 off 只摘自己)
     current = 'hall';
     // 2026-08-31:大堂 X 是长轴(±61.8m 宽 130m),Z 是深度(±27.4m);玩家默认传送站 Z 边缘(yaw 朝 -X),
     // 第一眼沿长轴看到远端拱廊/钢架天窗(用户认可的标志性视角)
@@ -467,7 +491,7 @@ async function enterRoom(id) {
     obj.visible = true;
     place(obj, cfg);
     swapBounds(buildBounds(cfg));
-    ctx.kunlun.groundOverride = museumGround;
+    takeGround(); // E1:幂等压栈(已在栈则不叠层)
     current = 'room:' + id;
     // 离开大堂视觉(保留缓存,回大厅再显示)
     const hall = cache.get(HALL.url);
@@ -494,7 +518,7 @@ async function exitToHall() {
   if (hall) hall.visible = true;
   for (const p of portals) p.gp.visible = p.world === 'hall';
   swapBounds(buildBounds(HALL));
-  ctx.kunlun.groundOverride = museumGround;
+  takeGround(); // E1:幂等压栈
   current = 'hall';
   await teleportTo(HALL.X + 2, HALL.Z + 4, Math.PI / 2);
 }
@@ -507,7 +531,7 @@ async function exitToGallery() {
   if (hall) hall.visible = false;
   for (const p of portals) p.gp.visible = p.world === 'gallery';
   restoreGalleryBounds();
-  ctx.kunlun.groundOverride = prevOverride; // 还给 eternal
+  giveGroundBack(); // E1:只摘 museum 层,下层(eternal/planets)原样——不再还原可能过期的 prev
   current = 'gallery';
   await teleportTo(6, 24.5, Math.PI);
 }
@@ -521,6 +545,7 @@ bag.custom.push(function () {
   for (const obj of cache.values()) s.remove(obj);
   if (museumLight) s.remove(museumLight);
   restoreGalleryBounds();
+  giveGroundBack(); // E1:HMR 热替对称退订(人在馆内热替时不残留 museum 层)
 });
 
 if (typeof window !== 'undefined')

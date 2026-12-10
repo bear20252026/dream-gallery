@@ -223,7 +223,7 @@ function makeLabel(text, sub, color) {
       cx.beginPath();
       cx.roundRect(8, 8, 240, 80, 16);
       cx.fill();
-    } else cx.fillRect(8, 8, 240, 80, 16);
+    } else cx.fillRect(8, 8, 240, 80); // 旧浏览器没有 roundRect:退化成直角(第 5 个实参 fillRect 收不到,也无需)
     cx.fillStyle = color || '#ffffff';
     cx.font = 'bold 28px Arial';
     cx.textAlign = 'center';
@@ -387,11 +387,33 @@ async function refreshMode() {
     }
     applyMode();
   } catch (e) {
-    /* 失败保持现状 */
+    // 失败保持现状(下轮 60s 重试);补 warn 留痕便于排障(2026-11-11 空 catch 复核:可疑级)
+    console.warn('[mode] siteconfig 轮询失败,保持现状待下轮重试', e);
   }
 }
 refreshMode();
-setInterval(refreshMode, 60000);
+// 2026-11-18 第五轮审计:补隐藏闸(照 media-files 模式)——后台标签页不空拉,回前台立即补一次。
+// 定时器句柄入 bag,HMR 热替对称清(原 setInterval 无人持有,热替会叠第二条)。
+let modePollTimer = setInterval(refreshMode, 60000);
+function onModeVisibility() {
+  if (document.hidden) {
+    if (modePollTimer) {
+      clearInterval(modePollTimer);
+      modePollTimer = null;
+    }
+  } else {
+    refreshMode();
+    if (!modePollTimer) modePollTimer = setInterval(refreshMode, 60000);
+  }
+}
+document.addEventListener('visibilitychange', onModeVisibility);
+bag.custom.push(function () {
+  if (modePollTimer) {
+    clearInterval(modePollTimer);
+    modePollTimer = null;
+  }
+  document.removeEventListener('visibilitychange', onModeVisibility);
+});
 
 ctx.mode.renderCustomLinks = renderCustomLinks; // 2026-09-20 收编登记册(mode 域)
 ctx.mode.applyTexGate = applyTexGate;

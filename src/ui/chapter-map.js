@@ -14,7 +14,8 @@ import {
   canTravel,
   encodeSave,
   decodeSave,
-  applySave,
+  importSave,
+  restoreSave,
 } from '../shared/chapter-map-logic.mjs';
 
 const TEXT = {
@@ -49,6 +50,25 @@ const TEXT = {
     en: 'Loading replaces your current progress and reopens the game. Tap again to confirm.',
   },
   applySure: { zh: '确定,载入', en: 'Yes, load it' },
+  undo: { zh: '撤销上一次载入', en: 'Undo last load' },
+  undoConfirm: {
+    zh: '把进度退回载入那份存档码**之前**的样子并重新打开。确定的话再点一次。',
+    en: 'Returns your progress to what it was **before** that save code, then reopens the game. Tap again to confirm.',
+  },
+  undoSure: { zh: '确定,撤销', en: 'Yes, undo' },
+  // —— M-04(第六轮审计):写失败必须说出来,不能"载入成功"地少存几项 ——
+  noBackup: {
+    zh: '这个浏览器存不下备份(存储已满或被禁用)。没有备份,载入出错就回不去了,已停止载入。',
+    en: 'This browser could not store a backup (storage is full or disabled). Without a backup a wrong load cannot be undone, so nothing was loaded.',
+  },
+  partial: {
+    zh: '有 N 项存档没能存下(存储已满或被禁用)。重新打开游戏看到的是实际存下的进度;想退回载入前,点「撤销上一次载入」。',
+    en: 'N save field(s) could not be written (storage is full or disabled). Reopening the game shows what actually saved; to go back, use Undo last load.',
+  },
+  undoFail: {
+    zh: '存档没能写回这个浏览器(存储已满或被禁用)。载入前的快照还在,可以再点一次重试。',
+    en: 'The save could not be written back to this browser (storage is full or disabled). The snapshot from before the load is still there - tap again to retry.',
+  },
   close: { zh: '合上', en: 'Close' },
   busy: {
     zh: '先把眼前这段对话或动作完成,再出发。',
@@ -169,6 +189,39 @@ export function createChapterMap() {
     const load = el('button', 'ghost', tt(TEXT.load), row);
     load.type = 'button';
     load.dataset.save = 'load';
+    // 载入前快照(2026-10-14 第五轮审计 G):导错码就等于覆盖当前进度,而玩家手上常常只有那份
+    // 几个月前复制的码 ⇒ 回不去。有备份才多这颗按钮(没备份时不摆一个点了没东西可撤的空位)。
+    const rawBackup = ctx.store.json('saveBackup', null);
+    const backup =
+      rawBackup && rawBackup.data && typeof rawBackup.data === 'object' ? rawBackup : null;
+    let undo = null;
+    if (backup) {
+      const when = new Date(Number(backup.at) || 0).toLocaleDateString(
+        scriptLang() === 'en' ? 'en' : 'zh-CN'
+      );
+      undo = el('button', 'ghost', tt(TEXT.undo) + ' · ' + when, row);
+      undo.type = 'button';
+      undo.dataset.save = 'undo';
+      undo.onclick = () => {
+        if (undo.dataset.armed !== '1') {
+          undo.dataset.armed = '1';
+          msg.textContent = tt(TEXT.undoConfirm);
+          undo.textContent = tt(TEXT.undoSure);
+          return;
+        }
+        // 快照存的是**字段值本身**,不经 decodeSave ⇒ 不会被它的钳位(str 截 40、num 夹 0-99)改写
+        const r = restoreSave(ctx.store, backup);
+        if (r.action === 'partial') {
+          // 撤到一半就 reload = 把"实际存下了什么"藏起来;快照也没清,清了就再没有重试的依据
+          console.warn('[chapter-map] 撤销未能落盘:', r.failed.join(', '));
+          undo.dataset.armed = '';
+          undo.textContent = tt(TEXT.undo) + ' · ' + when; // 标签复原(带日期那版)
+          msg.textContent = tt(TEXT.undoFail);
+          return;
+        }
+        location.reload();
+      };
+    }
     const msg = el('div', 'cm-msg', '', book);
     const box = el('textarea', '', null, book);
     box.style.display = 'none';
@@ -208,7 +261,21 @@ export function createChapterMap() {
         apply.textContent = tt(TEXT.applySure);
         return;
       }
-      applySave(ctx.store, data);
+      // 顺序(先快照、后覆盖、只有全落盘才 reload)在 shared/chapter-map-logic.mjs 的 importSave 里,单测钉死
+      const r = importSave(ctx.store, data);
+      if (r.action === 'noBackup') {
+        apply.dataset.armed = '';
+        apply.textContent = tt(TEXT.apply);
+        msg.textContent = tt(TEXT.noBackup);
+        return;
+      }
+      if (r.action === 'partial') {
+        console.warn('[chapter-map] 载入未能全部落盘:', r.failed.join(', '));
+        apply.dataset.armed = '';
+        apply.textContent = tt(TEXT.apply);
+        msg.textContent = tt(TEXT.partial).replace('N', String(r.failed.length));
+        return; // 不 reload:提示会被刷掉,而这份缺项进度要玩家自己决定重开还是撤销
+      }
       location.reload();
     };
   }

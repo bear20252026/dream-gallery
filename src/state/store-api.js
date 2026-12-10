@@ -1,6 +1,6 @@
 // store-api.js — 存档深模块·纯持久化层(2026-08-29 自 store.js 拆出)
 // 拆分目的:本文件**不依赖 ctx.js**,使独立页面入口(如 lobby.html → src/room/lobby.js)
-// 也能复用同一套存档语义,而不必把整个 ctx.js(GameLoop/实体注册表/输入管理器/8 个命名空间)
+// 也能复用同一套存档语义,而不必把整个 ctx.js(实体注册表/输入管理器/7 个命名空间)
 // 拖进轻量页面。store.js 仅负责把本 api 挂到 ctx.ui.store。
 //
 // 深模块:42 把 localStorage 钥匙在此登记造册(SCHEMA),键名字符串只出现在本文件。
@@ -37,6 +37,12 @@ const SCHEMA = {
   nick: { key: 'galleryNick', type: 'str' }, // 访客昵称
   prefix: { key: 'kunlunPrefix', type: 'str' }, // 昵称前缀(六合藏梦人·)
   roomName: { key: 'roomName', type: 'str' }, // 大厅:上次使用的房间昵称(lobby.html 独立入口预填用)
+  // 载入存档码**之前**的进度快照(2026-10-14 第五轮审计 G):导错一份码就等于覆盖当前进度,
+  // 而玩家手上往往只有那份"几个月前复制的"存档码,回不去。章节地图在 applySave 前写这里,
+  // 并在存档区给出一次性「撤销上一次载入」(带时间,免得把"撤销"和"回到很久以前"搞混)。
+  // ⚠️ 存的是**字段值本身**(collectSave 的结果),不是存档码:①存档码里套存档码会每导一次翻倍长;
+  //    ②decodeSave 有钳位(str 截 40 字符、num 夹 0-99),拿它当"撤销"路径会悄悄改写玩家的原值。
+  saveBackup: { key: 'b612SaveBackup', type: 'json' },
   scene2: { key: 'b612Scene2', type: 'flag' }, // 画羊四笔完成标记(B612 剧本第2场)
   page1: { key: 'b612Page1', type: 'flag' }, // 书页一完成(第3场 B612 回忆夜)
   // 书页二(玫瑰相见)完成标记,2026-10-03 新增。此前书页一/二/三共用一个 page1,
@@ -83,6 +89,8 @@ const SCHEMA = {
   kunlunVer: { key: 'kunlunVer', type: 'str' }, // 存档版本迁移标记(index.html 开机块写入,先于一切模块)
   uiFold: { key: 'b612UiFold', type: 'json' }, // 大站位 UI 收纳状态(questHud 折叠等)
   journeyMemories: { key: 'b612JourneyMemories', type: 'json' }, // 旅途观察手札；只存已完成的回忆
+  // 星之旅程四幕放映进度(2026-11-15):{done:[actId]}。未登记键 setJson 会抛,必须在此登记。
+  voyageScenes: { key: 'b612VoyageScenes', type: 'json' },
   journeyTaskCheckpoint: { key: 'b612JourneyTaskCheckpoint', type: 'json' }, // 当前任务内的观察点与时间刻度
   homeMemoryStep: { key: 'b612HomeMemoryStep', type: 'num' }, // 家的四站；完成互动后才保存
   kingMemoryStep: { key: 'b612KingMemoryStep', type: 'num' }, // 国王对白/互动的六段检查点
@@ -100,9 +108,25 @@ const SCHEMA = {
   witness: { key: 'b612Witness', type: 'json' },
   // 玩家关掉了剧情背景音乐(右下「音乐」钮;ui/story-music.js)
   musicOff: { key: 'b612MusicOff', type: 'flag' },
+  // 星之旅程:到过 B612 的持久标记(ui/voyage-scenes.js 世界切换时写,防重登重复自动开幕)
+  voyageB612: { key: 'b612VoyageB612Seen', type: 'flag' },
+  // 温柔度测试最近一次作答(gate/quiz.js 的两条路共用:DOM 面板与 3D 墙面面板)。
+  // 只记录、不分支(与 witness 同一口径 —— 眼下没有玩法读它,读它之前先想清楚给谁看)。
+  gentleTest: { key: 'b612GentleTest', type: 'json' },
   // 2026-10-04 剧本补全:地球的一天(第 10 场)走到第几站;earthDay = 地球一天走完(之后才去找井)
   earthStep: { key: 'b612EarthStep', type: 'num' },
   earthDay: { key: 'b612EarthDay', type: 'flag' },
+  // 全站音视频总闸(core/av-switch.js,2026-11-11 技术债收口):?av=1 开 / ?av=0 关 / 记忆开关。
+  // 此前直写 localStorage 绕过登记册;现经 store.flag/mark/unmark,语义逐点对齐('1'=开,删除=关)。
+  avOn: { key: 'avOn', type: 'flag' },
+  // 后台调试/CI 后门(admin/admin-core.js,2026-11-11 技术债收口):控制台塞 x-token 强制回头像鉴权。
+  // admin 是独立子系统(不加载 ctx),但 store-api 零依赖可复用(同 lobby);此处只登记读出口,
+  // sessionStorage 兜底仍由 admin-core 自持(store-api 只管 localStorage 这一层)。
+  adminXToken: { key: 'admin_x_token', type: 'str' },
+  // 成就徽章已通报记录(C4,2026-11-12):存已弹过提示的徽章 id 数组。
+  // ⚠️ 只用于"哪些已经通报过",**不是达成依据** —— 达成永远由 shared/achievements.mjs 按既有进度
+  //   实时判定,所以清掉这个键不会丢成就(只会重新通报一次)。脏 id 由纯核过滤。
+  achievementsSeen: { key: 'b612AchievementsSeen', type: 'json' },
 };
 function entry(name) {
   const e = SCHEMA[name];

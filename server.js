@@ -9,7 +9,9 @@
 // 配置文件: 以上均可在 .env 中设置(真实环境变量优先)
 //
 // 路由(2026-09-02 拆分):所有 API 端点集中声明在 lib/routes.js(带 auth 标注),
-// 本文件只负责:安全头 → 路由分发 → 入口守卫 → 访问统计 → 静态服务。
+// 本文件只负责:安全头 → API 封禁守卫 → 路由分发 → 入口守卫 → 访问统计 → 静态服务。
+//   API 封禁守卫(lib/gate.apiBanGuard,2026-10-12):拉黑 IP / 被踢设备在 dispatch 之前即拒,
+//   堵住「entryGate 排在路由分发之后 → public API 绕过封禁校验」的洞;豁免入口/重进流四端点。
 
 const http = require('http');
 const fs = require('fs');
@@ -40,7 +42,7 @@ process.on('unhandledRejection', (e) => {
 const { ROOT, PORT, TOKEN, IS_PROD } = require('./lib/config');
 const { sendJson, safeJoin } = require('./lib/util');
 const { recordVisit } = require('./lib/store');
-const { entryGate } = require('./lib/gate');
+const { entryGate, apiBanGuard } = require('./lib/gate');
 const { serveStatic } = require('./lib/files');
 const { dispatch } = require('./lib/routes');
 const { canServeMedia } = require('./lib/siteconfig');
@@ -92,6 +94,15 @@ const handler = (req, res) => {
     res.end();
     return;
   }
+
+  // ===================== API 层封禁守卫(2026-10-12 外部审计第四轮 Batch1) =====================
+  // dispatch 整张声明式路由表排在 entryGate 之前 ⇒ 被拉黑 IP / 被踢设备过去能打通所有 auth:'public'
+  // 的接口(/api/chat、/api/wish、匿名 /api/uploads、/api/mylinks、/api/tts、/api/clicks、/api/report、
+  // /api/entry/rename、vision……)。身份封禁裁决在此前移,覆盖整个 /api/ 面。
+  // 豁免入口/重进流(POST collect/reapply、GET status/watch——SSE 秒级踢出通道,拦了踢出就隐身),
+  // 详见 lib/gate.js 的 apiBanGuard。命中封禁即 403 JSON + Cache-Control: no-store(sendJson 自带)。
+  // ⚠️ 只读裁决:不建档、不计数、不改会话、不落盘。静态/页面请求不在此管辖(下面 entryGate 管)。
+  if (apiBanGuard(req, res, pathname)) return;
 
   // ===================== 路由分发(声明式路由表,见 lib/routes.js) =====================
   if (dispatch(req, res, pathname, query)) return;
@@ -148,10 +159,36 @@ const SHUTDOWN_DRAIN_MS = 15000;
 let shuttingDown = false;
 function beginShutdown(exit) {
   try { flushTrack(); } catch (e) { console.error('[shutdown] 埋点批量落盘失败:', e && (e.message || e)); }
+  // 审计2修 P2-3:热写免落盘期间 stats.total/byDay 等聚合只在内存,靠冷路径 save 才落盘。
+  // 优雅关闭必须同步落一次,否则纯热写窗口内的计数重启即丢(崩溃仍靠启动归并兜底明细)。
+  try { require('./lib/store').saveGateDataSync(); } catch (e) { console.error('[shutdown] gateData 同步落盘失败:', e && (e.message || e)); }
+  // AI 用量台账是合并写盘(5s / 20 条),退出前必须 stop() 收尾,否则窗口内最后几条丢盘。
+  // stop() 现在走同步写并返回结论(2026-10-14 M-11:入队式的收尾在 SIGKILL 面前不可信)。
+  try {
+    const st = require('./lib/aiusage').stop();
+    if (st && st.ok === false) {
+      console.error('[shutdown] AI 用量台账收尾**没落成**:', st.error || '无错误信息', '仍待写条数:', st.pending);
+    }
+  } catch (e) { console.error('[shutdown] AI 用量收尾失败:', e && (e.message || e)); }
+  // 保留期清扫的日定时器(已 unref),与其它后台定时器口径一致:显式停一次不留悬挂。
+  try { require('./lib/retention').stopRetention(); } catch (e) { console.error('[shutdown] 保留期清扫停止失败:', e && (e.message || e)); }
+  // R2 待发台账:stopOutbox() = 合并落盘 + 清两个定时器(不要只调 flush(),那会留悬挂句柄)。
+  // ⚠️2026-10-14 M-17:stopOutbox() 现在返回结论 —— 以前 `flush(); return was;` 把落盘成败丢了,
+  //   这一行"没抛"就被读成"已落盘"。台账写坏了并不致命(内存台账照常,下次变更再试),
+  //   但关闭日志必须说真话,否则排查"R2 为什么少了一批对象"时会被这条误导。
+  try {
+    const st = require('./lib/r2outbox').stopOutbox();
+    if (st && st.flushed === false) {
+      console.error('[shutdown] R2 台账收尾**没落成**(内存照常,下次变更再试):', st.error || '无错误信息', '未同步条数:', st.pending);
+    } else if (st && st.pending) {
+      console.log('[shutdown] R2 台账已落盘,仍待补推 ' + st.pending + ' 条(那是网络侧的事,不是没存上)');
+    }
+  } catch (e) { console.error('[shutdown] R2 台账收尾失败:', e && (e.message || e)); }
   try { closeMediaSse(); } catch (e) { console.error('[shutdown] SSE 收束失败:', e && (e.message || e)); }
   try {
     const filesUpload = require('./lib/files-upload');
     if (typeof filesUpload.stopChunkGc === 'function') filesUpload.stopChunkGc(); // 分片 GC 定时器
+    if (typeof filesUpload.stopVideoNormalize === 'function') filesUpload.stopVideoNormalize(); // 分片视频补转定时器
   } catch (e) { console.error('[shutdown] 分片 GC 清理失败:', e && (e.message || e)); }
   if (!server) { exit(); return; }
   server.close(() => {
@@ -178,6 +215,42 @@ server.listen(PORT, () => {
   console.log(TOKEN ? `API 鉴权已启用(TOKEN),请求需带 ?token= 或 x-token 头` : `API 未启用鉴权(设置环境变量 TOKEN 可开启)`);
   console.log(`入口守卫已启用:自由进画廊;仅拦截被踢出设备(重进需申请)与拉黑 IP。后台: /admin?token=<TOKEN>`);
   if (!TOKEN) console.error('[安全告警] TOKEN 未设置:后台 /admin 不可用(fail-closed),auth:write 档的上传/大屏/删除接口仅本地可达。生产请在 .env 设置 TOKEN 后 pm2 restart gallery --update-env');
+  // 保留期清扫(lib/retention.js)与 R2 待发台账(lib/r2outbox.js)的启动点都在入口这一层:
+  // 两者都反向依赖 store/client-errors,接进底座会造出循环依赖(《npm run deps》是硬门禁)。
+  // RETENTION_DISABLED=1 由 retention 自己守;两个 start 都幂等且定时器 unref。
+  //
+  // 热集合持久层(B5 拆双轨后)的启动点同样放在入口这一层:迁移建表 + 旁路→表幂等并集回灌。
+  // 必须先于 startRetention —— 回灌把旁路数据补进表,紧接着保留期按同一批 cutoff 裁一遍,
+  // 于是回灌不会把已经过保留期的历史又留在库里(隐私承诺 DG-PRIV-001 不打折)。
+  // shadow.start 内部全程 try/catch:表建不起来/回灌炸了都只是持久层停用(写读回旁路),服务照常。
+  try {
+    const shadow = require('./lib/shadow');
+    const report = shadow.start(require('./lib/store').gateData);
+    if (!report.enabled) {
+      console.log(`[shadow] 真表持久层未启用(${report.reason}):四个热集合走 json/kv 旁路,恢复后启动回灌`);
+    } else {
+      const s = shadow.shadowStats();
+      const bf = Object.entries(report.backfill).filter(([, n]) => n > 0).map(([k, n]) => `${k}=${n}`);
+      console.log(
+        `[shadow] 真表持久层已启用:库结构 v${report.schema && report.schema.to}` +
+        `,旁路回灌 ${bf.length ? bf.join(' ') : '无(旁路增量均已在表)'}` +
+        `,当前表行数 ${JSON.stringify(s.tables)}`
+      );
+      // 2026-11-17 B5 拆双轨:真表是四热集合唯一权威。启动只做"旁路→表"回灌
+      // (shadow.start 内部:幂等并集,旁路有表无的才补入,覆盖首次建表/运行中SQLite失效攒批),不再做反向
+      // "表→数组归并"、启动对账、disable 回退、HOT_READ 闸——矩阵五件套原子拆除。
+      // SQLite 不可用时 shadow.start 返回 enabled=false,热写自动回 json/kv 旁路
+      // (数组+saveGateData),读门面返回 null 回旁路数组,"离线也能发"契约保住。
+      console.log('[hotread] B5:真表为唯一权威,热写落表即免整库落盘;SQLite 不可用回 json/kv 旁路');
+    }
+  } catch (e) { console.error('[startup] 真表持久层启动失败(不影响服务,写读回旁路):', e && (e.message || e)); }
+  try { require('./lib/retention').startRetention(); } catch (e) { console.error('[startup] 保留期清扫启动失败(不影响服务):', e && (e.message || e)); }
+  try { require('./lib/r2outbox').startOutbox(); } catch (e) { console.error('[startup] R2 待发台账启动失败(不影响服务):', e && (e.message || e)); }
+  // 分片视频"空闲补转"(2026-10-13):启动扫一次 + 每小时一次,把走分片上传、直传通道本来会给它
+  // 规范化成 mp4 却没有的视频补上(队列单工位 + nice -n 19,盘余低于水位或取不到就整批不捡,
+  // 且只吃 gateData.uploads 有归属记录的名字 —— 主人手工 scp 的归档绝不会被改名)。
+  // 刻意**不在模块加载时自启**(与分片 GC 不同):否则每个单测 require 到 files-upload 就会起 ffmpeg。
+  try { require('./lib/files-upload').startVideoNormalize(); } catch (e) { console.error('[startup] 分片视频补转启动失败(不影响服务):', e && (e.message || e)); }
   console.log(`路由: ${ROUTES.length} 个端点已注册(明细见 lib/routes.js)`);
 });
 

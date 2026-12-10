@@ -106,8 +106,8 @@ D:\b - 副本 (2)\                ← 工作区根(一切改动都在这里发�
    │  ③ npm run build → dist/
    │  ④ tar 打包 dist → scp 到阿里云
    ▼
-阿里云 101.133.235.110 /opt/gallery/   ← Node(pm2 进程名 gallery)跑 server.js
-   │  端口 3000:直接访问 http://101.133.235.110:3000/(裸后端,调试用)
+阿里云源站 $HOST /opt/gallery/   ← Node(pm2 进程名 gallery)跑 server.js
+   │  端口 3000:源站直连仅调试用($HOST 见 .deploy-host.env,不写进公开文档)
    ▼
 Cloudflare(cloudbear.cloud 域名 + HTTPS 证书 + 边缘缓存)
    │  https://cloudbear.cloud/          ← 用户真正访问的网址
@@ -147,24 +147,31 @@ Cloudflare(cloudbear.cloud 域名 + HTTPS 证书 + 边缘缓存)
 ### 步骤 4:测试门禁(全绿才能往下走)
 - **如何**(2026-08-29 校准):
   ```bash
-  npm test                                # = 下面三条
-  node scripts/test/test-store.js         # 存档原子写 4 项
-  node scripts/test/test.js               # 后端 125 项:数据校验/API/安全/审批门/上传/邀请
+  npm test                                # = 六条子门禁,不是三条(2026-10-15 按 package.json 核对)
+  node scripts/test/test-store.js         # 存档原子写
+  node scripts/test/test-store-sqlite.js  # SQLite 持久层(2026-10-14 起才进 npm test 与 CI)
+  node scripts/test/test.js               # 后端 108 项:数据校验/API/安全/审批门/上传/邀请
+  node scripts/test/test-session.js       # 会话机制
+  node scripts/test/test-upload-security.js # 上传归属
   node scripts/test/test-mobile.js        # 手机渲染 6 项:着色器/JS异常/空屏
-  npx vitest run                          # 前端单测 82 项
+  npx vitest run                          # 前端单测 1088 项 / 97 文件(2026-10-15 15:00 实测)
+  node scripts/admin/probe-isolation-guard.cjs # 数据根隔离闸:自起 server.js 的脚本必须指临时数据根
   ```
+  各项**条数只写在 AGENTS.md「上线前必跑」一处**(这里原来抄过 4/125/82 这些旧数,已改成不重复记账)。
 - 专项探针(改动涉及对应领域时跑):
   ```bash
   node scripts/probe/overlay-probe.js       # 12 项 弹层三铁律
   node scripts/probe/store-probe.js         # 11 项 存档单一出口
-  node scripts/probe/media-rules-probe.js   #  8 项 媒体可见性
+  # (媒体可见性专项 media-rules-probe.js 已于 2026-10-15 退役:夹具随「照片全库退役」没了 + 特殊模式已删,
+  #  且 spawn 不打 GATE_DATA_FILE/SQLITE_PATH ⇒ 现在默认拒绝运行并 exit 2。改可见性跑:
+  #  src/__tests__/mediarules.test.js 12 + lib-thumb-gate.test.js 14 + 本文件 test.js 媒体门禁段 12 + api-ban-upload-probe.cjs 22)
   node scripts/probe/ctx-bus-probe.js       #  8 项 ctx 命名空间契约
   node scripts/probe/spirit-hud-probe.js    #  5 项 灵蕴指引
   node scripts/probe/ark-free-probe.js      # 13 项 飞舟自由飞(含撞地钳制/疆域回推)
   node scripts/probe/security-fix-probe.js  # 13 项 安全基线
   ```
 - 大版本加跑:`node scripts/test/verify-all.js`(门禁→模式→邀请函→特殊访问→彩蛋全链路)
-- **产出**:全绿记录(九套专项合计 201 项 + vitest 82 项)。**任何一项红,回到步骤 2,不准部署。**
+- **产出**:全绿记录(专项探针与 vitest 的条数以 AGENTS.md「上线前必跑」为准,本文件不再重复记账——原句"201 项 + vitest 82 项"是 2026-08-29 的旧数,已作废)。**任何一项红,回到步骤 2,不准部署。**
 - **探针跑不起来先查开发入口**:本地门禁探针走的是仓库根 `index.html` 的**原生 ESM + importmap**
   路径。若全部卡在 `waitForFunction` 超时,多半是 `vendor/` 缺文件——跑
   `node scripts/gen/sync-vendor.js` 重建;新增 `three/examples/jsm/**` 依赖时须同时登记
@@ -181,13 +188,9 @@ Cloudflare(cloudbear.cloud 域名 + HTTPS 证书 + 边缘缓存)
   cd dream-gallery && npm run build
   cd dist && tar czf "../gallery-dist.tgz" --exclude=models . && cd ..
 
-  # ② 上传(注意:scp/ssh 是 Windows 原生 exe,源路径必须用 Windows 绝对路径)
-  scp -i "C:/Users/17296/gk.pem" "C:/Users/17296/<你的路径>/dream-gallery/gallery-dist.tgz" root@101.133.235.110:/tmp/
-
-  # ③ 服务器解包(server.js 直接服务 /opt/gallery 根目录,index.html 与 assets 都在根)
-  ssh -i "C:/Users/17296/gk.pem" root@101.133.235.110 "cd /opt/gallery && rm -rf assets && tar xzf /tmp/gallery-dist.tgz"
-
-  # ④ 只有改了 server.js / lib/ 才需要:ssh ... "pm2 restart gallery"
+  # ②③④ 上传/解包/重启(2026-11-11 审计 P3-1 后统一走发布入口,源站地址与私钥路径不再写进公开文档):
+  # 先配好 HOST(环境变量或仓库根 .deploy-host.env,gitignore)与受控私钥(SSH_KEY 或 ~/.ssh/gk-deploy.pem)
+  bash scripts/release.sh   # 内含 CI 闸门、后端先行、按清单差集清理、漂移校验
   ```
 - **铁律**:`dist/assets/` **整目录全量替换**——哈希变了,只传 index.html 会让旧包 404 白屏
 - **纯前端改动无需 pm2 restart**:静态文件即时生效(已线上验证)。只有后端文件变更才重启。
@@ -199,16 +202,16 @@ Cloudflare(cloudbear.cloud 域名 + HTTPS 证书 + 边缘缓存)
 - **连接方式**:SSH 密钥登录,无密码
   | 项 | 值 |
   |---|---|
-  | 主机 | `101.133.235.110`(域名 `cloudbear.cloud`) |
-  | 用户 | `root` |
-  | 私钥 | 本机 `C:/Users/17296/gk.pem`(**绝不入库**,见下方安全红线) |
+  | 主机 | `$HOST`(2026-11-11 审计 P3-1 后不再写进公开文档:见仓库根 `.deploy-host.env`,gitignore;域名 `cloudbear.cloud`) |
+  | 用户 | `$SSH_USER`(默认 root,可 env 覆盖) |
+  | 私钥 | 受控来源:`SSH_KEY` 环境变量或 `~/.ssh/gk-deploy.pem`(**绝不入库**,见下方安全红线) |
   | 应用目录 | `/opt/gallery/`(pm2 进程名 `gallery`) |
-- **登录与常用命令**:
+- **登录与常用命令**(先 `source .deploy-host.env` 或自行 export HOST/SSH_USER):
   ```bash
-  ssh -i "C:/Users/17296/gk.pem" root@101.133.235.110      # 登录
-  ssh -i "C:/Users/17296/gk.pem" root@101.133.235.110 "pm2 status gallery"   # 查进程
-  ssh -i "C:/Users/17296/gk.pem" root@101.133.235.110 "pm2 logs gallery --lines 50"  # 查日志
-  ssh -i "C:/Users/17296/gk.pem" root@101.133.235.110 "pm2 restart gallery"  # 重启(仅后端改动需要)
+  ssh -i "$SSH_KEY" "$SSH_USER@$HOST"      # 登录
+  ssh -i "$SSH_KEY" "$SSH_USER@$HOST" "pm2 status gallery"   # 查进程
+  ssh -i "$SSH_KEY" "$SSH_USER@$HOST" "pm2 logs gallery --lines 50"  # 查日志
+  ssh -i "$SSH_KEY" "$SSH_USER@$HOST" "pm2 restart gallery"  # 重启(仅后端改动需要)
   ```
 - **🚨 安全红线(公开仓,务必遵守)**:
   1. **私钥 `gk.pem` 永不提交**——本仓库 visibility=**PUBLIC**,私钥入库等于把服务器交给全网。

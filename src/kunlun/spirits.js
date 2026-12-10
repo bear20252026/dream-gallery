@@ -306,6 +306,9 @@ function collect(extKey, extLine) {
     ctx.ui.modeToast(
       (line.toast || sp.name + ' · ' + sp.emotion + ' · 已收入罗盘') + '（' + n + '/6）'
     );
+  // C4 成就通报(2026-11-12):拾得灵蕴 → 对应徽章;六齐时一并点亮「六合归位」。
+  // 延后一拍,让上面那句收集提示先说完,不与成就提示抢同一条 toast。
+  setTimeout(() => ctx.ui.announceAchievements && ctx.ui.announceAchievements(), 2800);
   setTimeout(() => {
     collecting = false;
     if (n >= 6) {
@@ -467,7 +470,7 @@ onTick(function () {
 function spiritsState() {
   const keys = gotKeys(),
     ti = nextIdx();
-  return SPIRITS.map((sp, i) => ({
+  const rows = SPIRITS.map((sp, i) => ({
     name: sp.name,
     en: sp.en,
     emotion: sp.emotion,
@@ -475,6 +478,9 @@ function spiritsState() {
     place: sp.place,
     state: keys.includes(sp.key) ? 'got' : i === ti && questActive() ? 'open' : 'locked',
   }));
+  // I2:星球版 place/name 装饰由 planets 注册的装饰器合成(它是唯一数据源扩展点,
+  // 不再反向覆写本函数);planets 未加载/已卸载 ⇒ 原样返回沙漠版。
+  return ctx.kunlun.spiritsDecorate ? ctx.kunlun.spiritsDecorate(rows) : rows;
 }
 function refreshSpiritsPage() {
   if (window.__refreshSpirits) window.__refreshSpirits();

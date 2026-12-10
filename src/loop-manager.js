@@ -54,13 +54,20 @@ function lerpAngle(a, b, t) {
 
 /**
  * 循环管理器
- * 合并旧的 an() 循环和新的 ctx.loop，统一游戏主循环
+ * 唯一游戏主循环:阶段调度(input/update/render/ui)+ 自适应画质 + 启停。
+ *
+ * 2026-11-20 L1(loop 域真拆第一刀):timeScale 从总线收回本类私有。
+ * 原先它躺在 `ctx.loop.timeScale` 上,而全仓唯一的读写方就是本类 ——
+ * 一个只有单个 owner 的可变状态挂在总线上,是"隐式耦合"最纯粹的形态。
+ * 现在 `ctx.loop` 与 src/loop.js 的 GameLoop 容器一起退场。
  */
 export class LoopManager {
   constructor(ctx) {
     this.ctx = ctx;
     this._running = false;
     this._lastTime = 0;
+    /** 时间缩放:1=常速,0=暂停。域内唯一 owner 就是本类(见文件头 L1)。 */
+    this.timeScale = 1;
     this._lastPosT = 0;
     this._lastDayT = 0;
     this._lastPlsT = 0;
@@ -78,6 +85,11 @@ export class LoopManager {
 
     // 性能监控
     this.frameCount = 0;
+    // 累计已执行的帧数(单调递增,不受帧率影响)。
+    // 与 frameCount/fps 的区别:那两个是「最近 ~1s 窗口」的瞬时值,
+    // Math.round 在帧率低于 1fps 时会恒为 0 —— 冒烟门禁拿 getFPS()>0
+    // 当「世界已启动」在慢 runner(swiftshader 软渲染)上会假超时。
+    this.frameTicks = 0;
     this.fps = 0;
     this.fpsUpdateInterval = 1000; // 每秒更新一次 FPS
     this.lastFpsUpdate = 0;
@@ -86,6 +98,9 @@ export class LoopManager {
     this._rafId = 0;
     /** 本模块起的定时器(目前无;stop 统一清,新增定时器 push 进来即可) */
     this._timers = [];
+    // 2026-11-17 A2 每帧对象复用:loop:frame 的 payload 此前每帧 new(60 个/秒 GC 压力)。
+    // 该事件当前零订阅方,复用同一对象安全;若未来有订阅方需长期持有,应自行拷贝快照。
+    this._framePayload = { dt: 0, now: 0, fps: 0 };
   }
 
   /**
@@ -123,7 +138,7 @@ export class LoopManager {
    * 暂停循环
    */
   pause() {
-    this.ctx.loop.timeScale = 0;
+    this.timeScale = 0;
     eventBus.emit('loop:paused');
   }
 
@@ -131,8 +146,22 @@ export class LoopManager {
    * 恢复循环
    */
   resume() {
-    this.ctx.loop.timeScale = 1;
+    this.timeScale = 1;
     eventBus.emit('loop:resumed');
+  }
+
+  /**
+   * 应用当前档位的像素比(2026-11-12 画质修复:统一出口)。
+   * ⚠️ 关键:renderer.setPixelRatio 之后**必须同步后处理 composer** ——
+   * EffectComposer 的 renderTarget 停在旧 dpr 会让后处理缓冲与画布错位,
+   * 表现为「越降档越糊、锯齿更明显」(主人报的糊/发虚根因之一)。
+   * 所有改档路径一律走这里,不再各自裸调 setPixelRatio。
+   */
+  _applyPixelRatio() {
+    const pr = this.PR_STEPS[this.prIdx];
+    this.ctx.scene.rnd.setPixelRatio(pr);
+    const sync = this.ctx.scene.syncPostProcessingPixelRatio;
+    if (sync) sync(pr, window.innerWidth, window.innerHeight);
   }
 
   /**
@@ -145,7 +174,7 @@ export class LoopManager {
       this.ctx.store.setJson('lowQuality', this.lowQuality);
     } catch (e) {}
     this.prIdx = this.lowQuality ? this.PR_STEPS.length - 1 : 0;
-    this.ctx.scene.rnd.setPixelRatio(this.PR_STEPS[this.prIdx]);
+    this._applyPixelRatio();
     if (this.ctx.ui.modeToast) {
       this.ctx.ui.modeToast(
         // 2026-10-03:此前写死「PixelRatio=1」,与实际最低档 0.75 不符,玩家按提示对不上号。
@@ -154,6 +183,12 @@ export class LoopManager {
           : '已恢复「高画质·自动」'
       );
     }
+    // 2026-11-13 性能护栏:程序化表面细节按档降强度 + 编译期砍细噪声。
+    // 此前这个事件全仓零监听 ⇒ 低画质只降分辨率,沙纹/植被/灰泥/水面仍付全额噪声开销。
+    // 动态 import:主循环不该静态拖进沙漠材质链(入口减重口径同 vite.config 的 entry-weight 断言)。
+    import('./scene/desert/detail-quality.js')
+      .then((m) => m.applyDetailQuality(this.lowQuality))
+      .catch(() => {}); // 非主世界/未加载沙漠时静默跳过
     eventBus.emit('loop:qualityChanged', this.lowQuality);
   }
 
@@ -167,7 +202,7 @@ export class LoopManager {
       // 手动低画质:钉死最低档,不再自适应回升
       if (this.prIdx !== this.PR_STEPS.length - 1) {
         this.prIdx = this.PR_STEPS.length - 1;
-        this.ctx.scene.rnd.setPixelRatio(this.PR_STEPS[this.prIdx]);
+        this._applyPixelRatio();
       }
       return;
     }
@@ -185,11 +220,11 @@ export class LoopManager {
     // >45 即回升(此前 52 太苛刻,升不回去,长期停留在糊档)。
     if (avg < 25 && this.prIdx < this.PR_STEPS.length - 1) {
       this.prIdx++;
-      this.ctx.scene.rnd.setPixelRatio(this.PR_STEPS[this.prIdx]);
+      this._applyPixelRatio();
       this.prLastChange = now;
     } else if (avg > 45 && this.prIdx > 0) {
       this.prIdx--;
-      this.ctx.scene.rnd.setPixelRatio(this.PR_STEPS[this.prIdx]);
+      this._applyPixelRatio();
       this.prLastChange = now;
     }
   }
@@ -207,11 +242,12 @@ export class LoopManager {
     const now = performance.now();
     let dt = Math.min((now - this._lastTime) / 1000, 0.1);
     this._lastTime = now;
-    // 兼容暂停:timeScale 由 LoopManager.pause/resume 写入 ctx.loop.timeScale
-    dt *= this.ctx.loop.timeScale ?? 1;
+    // 暂停:timeScale 由本类 pause/resume 写(见文件头 L1)
+    dt *= this.timeScale;
 
     // 更新 FPS 计数
     this.frameCount++;
+    this.frameTicks++;
     if (now - this.lastFpsUpdate > this.fpsUpdateInterval) {
       this.fps = Math.round((this.frameCount * 1000) / (now - this.lastFpsUpdate));
       this.frameCount = 0;
@@ -225,8 +261,12 @@ export class LoopManager {
     // 执行游戏循环阶段
     this._executePhases(dt, now);
 
-    // 触发帧完成事件
-    eventBus.emit('loop:frame', { dt, now, fps: this.fps });
+    // 触发帧完成事件(2026-11-17 A2:复用 payload 对象,消除每帧 new 的 GC 压力)
+    const fp = this._framePayload;
+    fp.dt = dt;
+    fp.now = now;
+    fp.fps = this.fps;
+    eventBus.emit('loop:frame', fp);
   }
 
   /**
@@ -328,14 +368,18 @@ export class LoopManager {
     if (world !== 'b612') this._updateCamera(dt, now);
 
     // 沙漠区块/水面/飞鸟/沙暴逐帧更新(多世界切割:仅主世界)
-    if (desert && world === 'main') desert.update(dt, now * 0.001);
+    // 锦鲤飞行期(flightLock)沙漠整体让位给原作品云海氛围:停区块/昼夜,避免每帧覆盖天空与雾色
+    const koiFlying = !!ctx.kunlun.flightLock;
+    if (desert && world === 'main' && !koiFlying) desert.update(dt, now * 0.001);
 
     // 统一昼夜(多世界切割:仅主世界)
-    if (world === 'main') {
+    if (world === 'main' && !koiFlying) {
       // 时间源可注入(2026-09-07 P4):默认挂真实时钟;测试/剧情机关经
       // ctx.media.dayTimeSource = () => 12 覆盖(0-24),不必再 monkey-patch dayNight。
       const src = ctx.media.dayTimeSource;
-      const hour = typeof src === 'function' ? Number(src(now)) % 24 : (12 + now / 2500) % 24;
+      // 2026-11-13 首屏:默认起点从正午改为黄金时刻 17.8 —— 打开的第一眼就是暖日落,
+      // 而不是随机落在灰档(主人真实浏览器首屏灰白的根因之一)。仍保持 60s 一周快转。
+      const hour = typeof src === 'function' ? Number(src(now)) % 24 : (17.8 + now / 2500) % 24;
       ctx.media.dayHour = hour;
       if (desert && now - this._lastDayT > 100) {
         this._lastDayT = now;
@@ -488,6 +532,15 @@ export class LoopManager {
         avatar.position.y = footY;
         // 角色朝向 = 模型朝向(移动时平滑转向移动方向,静止保持,环绕看正脸)
         avatar.rotation.y = _modelYaw + Math.PI;
+        // 2026-11-12 角色:步态(四肢摆动/躯干前倾/转身侧倾/呼吸起伏)。
+        // 必须在写完位置与朝向**之后**调用 —— 它要用同一帧的位移与转角。
+        const gaitTick = ctx.player.tickAvatarGait;
+        if (gaitTick) {
+          gaitTick(dt, _modelYaw);
+          // 起伏是相对偏移,叠在贴地高度之上(不改 footY 本身,物理契约不动)
+          const bob = avatar.children[0] && avatar.children[0].userData.bob;
+          if (typeof bob === 'number') avatar.position.y = footY + bob;
+        }
       }
     } else {
       // 第一人称
@@ -558,9 +611,10 @@ export class LoopManager {
   getPerformanceInfo() {
     return {
       fps: this.fps,
+      frameTicks: this.frameTicks,
       lowQuality: this.lowQuality,
       pixelRatio: this.ctx.scene.rnd.getPixelRatio(),
-      timeScale: this.ctx.loop.timeScale,
+      timeScale: this.timeScale,
     };
   }
 }
