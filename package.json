@@ -79,7 +79,7 @@
     "terser": "^5.51.4",
     "typescript": "^7.0.2",
     "vite": "8.4.1",
-    "vitest": "4.1.12"
+    "vitest": "5.1.2"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",
