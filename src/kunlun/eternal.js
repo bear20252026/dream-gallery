@@ -25,7 +25,9 @@ import * as THREE from 'three';
 import { ctx } from '../ctx.js';
 import { eventBus } from '../event-bus.js';
 import { hotBegin, hotEnd } from '../hot.js';
-import { onMediaChanged } from '../media-push.js'; // 服务端主动推送:后台增删照片即刷新晨光(2026-08-29)
+import { onMediaFiles } from '../media-files.js'; // 共享媒体列表管道:单轮询+SSE+隐藏暂停,与新媒体墙共用(2026-11-17 B7)
+import { addGroundLayer } from '../shared/ground-resolver.js'; // 地面中央层栈(E1:off按身份移除,不依赖LIFO)
+import { pushAtmosphereOverride } from '../scene/atmosphere-arbiter.js'; // 氛围中央仲裁(G1:进厅推层/离厅off)
 import {
   marbleTexture,
   floorInlayTexture,
@@ -57,9 +59,11 @@ const DOME_R = 15.4; // 穹顶半径(略小于墙圈,坐在檐口内)
 const DOME_H = 11; // 穹顶起拱高度
 const inHall = (x, z) => (x - HX) * (x - HX) + (z - HZ) * (z - HZ) < 18.5 * 18.5; // 含南侧平台
 // 物理接管(player.js groundY 每帧询问):厅内地面=展厅地板;走出平台边缘=回到沙漠引力(可滑翔落地)
-ctx.kunlun.groundOverride = function (x, z) {
+// 2026-11-18 E1:改中央层栈注册(ground-resolver)——厅内命中返回 FLOOR,未命中 undefined
+// 交还下层。off 按层身份移除,不依赖 LIFO:单独热替本模块不再抹掉上层(resetview/museum)。
+const offHallGround = addGroundLayer(function (x, z) {
   return inHall(x, z) ? FLOOR : undefined;
-};
+}, 'eternal-hall');
 // 小地图禁区(player.js 传送前询问):万镜画廊只能从金门进入
 ctx.kunlun.eternalKeepOut = function (x, z) {
   return inHall(x, z);
@@ -765,62 +769,56 @@ function disposeMorn() {
   }
   mornFrames = [];
 }
-function refreshMorning() {
-  fetch('/api/files?dir=photos', { cache: 'no-store' })
-    .then((r) => r.json())
-    .then((d) => {
-      const pool = (d.photos || []).filter((f) => !/^whiteboard-/i.test(f.name)); // 白板作品有专属墙,不进晨光
-      pool.sort((a, b) => (a.mtime < b.mtime ? -1 : a.mtime > b.mtime ? 1 : 0)); // 最早的在前
-      const picks = pool.slice(0, 3).map((f) => ({ name: f.name, mtime: f.mtime }));
-      for (const dm of DEMO_FILL) {
-        if (picks.length >= 3) break;
-        if (!picks.some((p) => p.name === dm)) picks.push({ name: dm, mtime: null });
-      } // 不够三张,演示照片补足
-      const key = picks
-        .slice(0, 3)
-        .map((p) => p.name)
-        .join('|');
-      if (key === mornPicks) return; // 集合没变,不重建(避免纹理反复重载)
-      mornPicks = key;
-      disposeMorn();
-      picks
-        .slice(0, 3)
-        .forEach((p, i) =>
-          mornFrames.push(
-            buildFrame(
-              EX - 0.1,
-              FRAME_Z[i],
-              -Math.PI / 2,
-              -1,
-              0,
-              'photos/' + encodeURIComponent(p.name),
-              p.name,
-              p.mtime,
-              '晨光留影'
-            )
-          )
-        );
-    })
-    .catch(() => {
-      const key = DEMO_FILL.slice(0, 3).join('|');
-      if (key === mornPicks) return;
-      mornPicks = key;
-      disposeMorn();
-      DEMO_FILL.slice(0, 3).forEach((n, i) =>
-        mornFrames.push(
-          buildFrame(EX - 0.1, FRAME_Z[i], -Math.PI / 2, -1, 0, 'photos/' + n, n, null, '晨光留影')
+// 2026-11-17 B7:晨光留影改接共享媒体列表管道(media-files.js),与新媒体墙共用一个
+// 45s 轮询 + 一个 SSE 订阅 + 一处隐藏暂停,不再各自拉 /api/files。数据用 name+mtime(全量响应带)。
+function applyMorning(d) {
+  const pool = (d.photos || []).filter((f) => !/^whiteboard-/i.test(f.name)); // 白板作品有专属墙,不进晨光
+  pool.sort((a, b) => (a.mtime < b.mtime ? -1 : a.mtime > b.mtime ? 1 : 0)); // 最早的在前
+  const picks = pool.slice(0, 3).map((f) => ({ name: f.name, mtime: f.mtime }));
+  for (const dm of DEMO_FILL) {
+    if (picks.length >= 3) break;
+    if (!picks.some((p) => p.name === dm)) picks.push({ name: dm, mtime: null });
+  } // 不够三张,演示照片补足
+  const key = picks
+    .slice(0, 3)
+    .map((p) => p.name)
+    .join('|');
+  if (key === mornPicks) return; // 集合没变,不重建(避免纹理反复重载)
+  mornPicks = key;
+  disposeMorn();
+  picks
+    .slice(0, 3)
+    .forEach((p, i) =>
+      mornFrames.push(
+        buildFrame(
+          EX - 0.1,
+          FRAME_Z[i],
+          -Math.PI / 2,
+          -1,
+          0,
+          'photos/' + encodeURIComponent(p.name),
+          p.name,
+          p.mtime,
+          '晨光留影'
         )
-      );
-    });
+      )
+    );
 }
-refreshMorning();
-// 每 45s 同步一次晨光(与新媒体墙同步周期一致;仅集合变化才重建)
-setInterval(refreshMorning, 45000);
-// 服务端主动推送:后台增删照片 → 立即刷新晨光三帧(不等轮询)
-// 接住退订函数:拆场时要摘掉,否则热重载后旧回调仍在刷新一批已销毁的画框
-const offMediaChanged = onMediaChanged(function (d) {
-  if (!d || d.dir === 'photos') refreshMorning();
-});
+// 拉取失败 fallback:演示照片补足三帧(保真原 catch 语义)
+function morningFallback() {
+  const key = DEMO_FILL.slice(0, 3).join('|');
+  if (key === mornPicks) return;
+  mornPicks = key;
+  disposeMorn();
+  DEMO_FILL.slice(0, 3).forEach((n, i) =>
+    mornFrames.push(
+      buildFrame(EX - 0.1, FRAME_Z[i], -Math.PI / 2, -1, 0, 'photos/' + n, n, null, '晨光留影')
+    )
+  );
+}
+// 订阅共享管道(订阅即喂缓存/启动即拉一次);接住退订函数:拆场时摘掉,
+// 否则热重载后旧回调仍在刷新一批已销毁的画框。变量名沿用 offMediaChanged(拆场处调用)。
+const offMediaChanged = onMediaFiles(applyMorning, morningFallback);
 
 // ===================== C2 展厅选片导入(2026-07-30) =====================
 // 本人从「我的上传」中挑选的作品,呈现在永恒展厅西墙(私人收藏墙);
@@ -871,7 +869,7 @@ ctx.kunlun.rebuildEternalPicks = buildImportFrames; // C2:选片保存后由设�
 // ⚠️ 位置有硬约束:paintings.js:527 的答题守卫会把 x∈(-19,19) 且 z∈(-13,29) 内的
 // 一切点击丢弃(quizPassed 之前)。原先门在 (15,-12) **正落在矩形里** ⇒ 新玩家点它
 // 毫无反应,只能靠罗盘绕路。现移到建筑 footprint 之外的沙地 (0,34):
-// z=34>29 出矩形,且距出生点(-3.5,70.5)约 36m,首屏朝北(166°)就能看见这道门。
+// z=34>29 出矩形,且距出生点(10,70)约 37m,首屏朝北(166°)就能看见这道门。
 const DOOR_X = 0,
   DOOR_Z = 34;
 const doorG = new THREE.Group();
@@ -1066,9 +1064,11 @@ function setUnlocked(announce) {
 // 所以这里**只做两件小事**,不动灯光/天穹(那些是排查途中基于误判的改动,已收回):
 //   ① 背景换星夜蓝:展厅在 400m 高空,窗外不该是沙漠暖色;
 //   ② 曝光略降 + 辉光收敛:星夜画廊的调性,画作不被 Bloom 冲淡。
-// ⚠️ 昼夜层每帧写曝光/辉光 ⇒ 厅内要持续压住;背景没人管,离厅时自己还原。
+// 2026-11-18 G1:厅内调性经中央氛围仲裁推层——override 在位时昼夜基准只记录不生效,
+// **不再需要每帧压住**(旧 workaround 废除);离厅 off 即落回最新昼夜基准。背景仍自管。
 let hallMoodOn = false;
 let savedBg = null;
+let offHallAtmos = null;
 const HALL_MOOD = { bloomStrength: 0.16, bloomThreshold: 0.88, exposure: 0.92 };
 function applyHallMood(inHallNow) {
   if (inHallNow === hallMoodOn) return;
@@ -1077,11 +1077,15 @@ function applyHallMood(inHallNow) {
   if (inHallNow) {
     savedBg = sc ? sc.background : null;
     if (sc) sc.background = new THREE.Color(0x0a0f1e);
-    ctx.scene.setAtmosphere && ctx.scene.setAtmosphere(HALL_MOOD);
+    if (offHallAtmos) offHallAtmos(); // 防重入叠层
+    offHallAtmos = pushAtmosphereOverride('hall', HALL_MOOD);
   } else {
     if (sc) sc.background = savedBg;
     savedBg = null;
-    // 曝光/辉光交回昼夜层(它每帧都写,下一帧自然覆盖)
+    if (offHallAtmos) {
+      offHallAtmos();
+      offHallAtmos = null;
+    } // 落回最新昼夜基准(无需等下一帧)
   }
 }
 
@@ -1098,8 +1102,7 @@ onTick(function () {
   // 永远盖在不透明几何之上。玩家进厅后相机距它仅 1.6m ⇒ 整屏被暖光糊满,
   // 星空顶与画作全被洗白。隐藏它之后夜蓝星图立刻显现(实机截图对比确认)。
   halo.visible = unlocked && !inHallNow;
-  // 昼夜层每帧覆写曝光/辉光 ⇒ 厅内必须持续压住,否则下一帧又被推回沙漠调性
-  if (hallMoodOn) ctx.scene.setAtmosphere && ctx.scene.setAtmosphere(HALL_MOOD);
+  // (G1:原"厅内每帧压住氛围"workaround 已废——中央仲裁 override 在位时昼夜基准不生效)
   if (unlocked) doorMat.emissiveIntensity = 0.45 + Math.sin(t * 2) * 0.15;
   for (let i = 0; i < shaftMats.length; i++)
     shaftMats[i].opacity = 0.42 + Math.sin(t * 1.2 + i * 1.7) * 0.08;
@@ -1153,7 +1156,8 @@ bag.custom.push(() => {
   ctx.scene.removeBounds && ctx.scene.removeBounds(myBounds);
   ctx.kunlun.eternalClick = null;
   ctx.kunlun.eternalKeepOut = null;
-  ctx.kunlun.groundOverride = null;
+  // E1:层栈对称退订——只摘自己这层,其他层(planets/resetview/museum)原样保留
+  offHallGround();
   ctx.kunlun.eternalTeleport = null;
   offTeleportEvt();
   ctx.kunlun.eternalWelcome = null;

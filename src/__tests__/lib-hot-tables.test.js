@@ -3,7 +3,7 @@
 //   ① 迁移幂等:跑两次不重复建表、不重复灌数据(schema_version 单向前进 + 回填哨兵);
 //   ② 影子写:四个集合(chat / linkClicks / clientErrors 两条信道 / visits)在既有写入点旁边落表,
 //      **读路径一条没动** —— 所以每个用例都同时断言"响应码/响应体与整改前一致";
-//   ③ SHADOW_WRITE=0 与 USE_SQLITE=0 两道闸:整个影子层停用(不建表、不写、不回填、不裁表);
+//   ③ SQLite 不可用(USE_SQLITE=0/句柄关)⇒ 持久层停用,业务照写 json/kv 旁路(B5 后 SHADOW_WRITE 闸已拆);
 //   ④ 双写炸了绝不外抛、绝不改请求结论(同一条失败只 console.warn 一次,之后只计数);
 //   ⑤ 保留期(DG-PRIV-001)覆盖新表:表侧 DELETE 与数组侧同 cutoff、同轮清扫,
 //      且**表侧删除不产生第二次全库落盘**;RETENTION_DISABLED=1 时表侧一起闸住;
@@ -11,9 +11,11 @@
 //   ⑦ 对账脚本三种机器可判的退出码 0/1/2。
 //
 // ===================== 测试隔离(硬要求)=====================
-// GATE_DATA_FILE / SQLITE_PATH / CLIENT_ERRORS_FILE 全部重定向到系统临时目录,
+// GATE_DATA_FILE / SQLITE_PATH / CLIENT_ERRORS_FILE / TTS_CACHE_DIR 全部重定向到系统临时目录,
 // **必须在 require lib 之前**设好 —— 否则 store.js 会打开仓库真实的 gate_data.db,
 // 影子写就会往开发机的真库里灌行(Windows EPERM / Linux ENOENT 会把 CI 打成假红)。
+// TTS_CACHE_DIR 同理:本文件的 runSweep/previewSweep 会连带 sweepTtsCache,
+// 不重定向就会去动仓库真实 .tts-cache(见 lib-retention.test.js 同一处注释)。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -31,9 +33,10 @@ const TMP_ERRORS = path.join(tmpDir, 'client_errors.json');
 process.env.GATE_DATA_FILE = TMP_JSON; // 必须在 require store 之前
 process.env.SQLITE_PATH = TMP_DB; // 影子表与 kv 快照同一个临时库
 process.env.CLIENT_ERRORS_FILE = TMP_ERRORS;
+process.env.TTS_CACHE_DIR = path.join(tmpDir, 'tts-cache'); // 真实 .tts-cache 不得被碰
 process.env.TOKEN = process.env.TOKEN || 'vitest-token-abc';
 process.env.RETENTION_DISABLED = '1'; // 自动定时器不启;表侧裁剪由用例显式放开
-delete process.env.SHADOW_WRITE; // 影子写默认开(本文件验的就是默认态)
+delete process.env.SHADOW_WRITE; // 历史遗留:闸已随 B5 拆除,此清理仅防外部环境串扰(无实际效果)
 
 const require = createRequire(import.meta.url);
 const store = require('../../lib/store.js');
@@ -53,7 +56,7 @@ const ratelimit = require('../../lib/ratelimit.js');
 const g = store.gateData;
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.UTC(2026, 9, 12, 12, 0, 0);
-const PARITY = path.join(ROOT, 'scripts/admin/table-parity.cjs');
+// (PARITY 常量随⑦对账段退役删除,G2)
 
 // ---------- 假请求 / 假响应(与 lib-track-rate.test.js 同一套形态)----------
 function mkRes() {
@@ -396,47 +399,10 @@ describe('② 影子写:四个集合在既有写入点旁边落表', () => {
 });
 
 // =====================================================================
-describe('③ 两道总闸', () => {
-  it('SHADOW_WRITE=0:四个写入点全部不落表,响应结论与数组行为一条不变', () => {
-    process.env.SHADOW_WRITE = '0';
-    expect(shadow.on()).toBe(false);
-
-    expect(postChat('关掉影子也要发得出去').res.code).toBe(200);
-    expect(postClick({ link: 'L' }).code).toBe(200);
-    expect(track.flushTrack()).toBe(1);
-    expect(postTrackError({ msg: 'e' }).code).toBe(200);
-    expect(reportClientError({ type: 'js', message: 'm', source: 's' }).code).toBe(200);
-    store.recordVisit(mkReq('203.0.113.44', {}, ua('off')), 'vid-x', null);
-
-    expect(tableCounts()).toEqual({
-      chat_messages: 0,
-      click_events: 0,
-      client_errors: 0,
-      visits: 0,
-    });
-    // 数组侧一切照旧(读路径本来就只吃数组)
-    expect(g.chat.length).toBe(1);
-    expect(g.linkClicks.length).toBe(1);
-    expect(g.clientErrors.length).toBe(1);
-    expect(g.visits.length).toBe(1);
-    // 表侧清扫同样停用
-    expect(shadow.pruneTables({ now: NOW + 999 * DAY, keepMs: retention.RETENTION_MS })).toEqual({
-      chat: 0,
-      clicks: 0,
-      errors: 0,
-      visits: 0,
-    });
-    delete process.env.SHADOW_WRITE;
-  });
-
-  it('SHADOW_WRITE=0 时 shadow.start 不建表也不回填', () => {
-    process.env.SHADOW_WRITE = '0';
-    const rep = shadow.start({ chat: [{ n: 'a', t: 'x', ts: 1 }] });
-    expect(rep.enabled).toBe(false);
-    expect(rep.reason).toBe('SHADOW_WRITE=0');
-    delete process.env.SHADOW_WRITE;
-  });
-
+// 2026-11-17 B5 拆双轨:SHADOW_WRITE 闸拆除(真表唯一权威,SQLite 可用即写)。
+// 原"SHADOW_WRITE=0 四写入点不落表/不建表"两条用例随闸删除。
+// 保留下面两条:它们钉的正是 json/kv 旁路契约——SQLite 不可用时业务照写、不抛、不建库。
+describe('③ SQLite 不可用 ⇒ 旁路契约(USE_SQLITE=0 / 句柄关)', () => {
   it('USE_SQLITE=0(子进程实测):影子层自动停用,.db 压根不生成,业务照写 JSON', () => {
     const dir = fs.mkdtempSync(path.join(tmpDir, 'nosqlite-'));
     const json = path.join(dir, 'gate_data.json');
@@ -766,103 +732,9 @@ describe('⑥ 保留期覆盖新表(DG-PRIV-001 的表侧)', () => {
 });
 
 // =====================================================================
-describe('⑦ 对账脚本 scripts/admin/table-parity.cjs 的三种退出码', () => {
-  function runParity(env) {
-    try {
-      const out = execFileSync(process.execPath, [PARITY], {
-        cwd: ROOT,
-        env: {
-          ...process.env,
-          GATE_DATA_FILE: TMP_JSON,
-          SQLITE_PATH: TMP_DB,
-          CLIENT_ERRORS_FILE: TMP_ERRORS,
-          ...(env || {}),
-        },
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      return { status: 0, out };
-    } catch (e) {
-      // 退出码直接来自 process.exit(e.status):判据不是管道尾巴的 $?
-      return {
-        status: typeof e.status === 'number' ? e.status : 2,
-        out: (e.stdout || '') + (e.stderr || ''),
-      };
-    }
-  }
-
-  /** 两边都从"同一个写入点"落一次,然后 await 快照写盘(让 kv/JSON 与表同时到货) */
-  async function makeBothSidesAgree() {
-    clearTables();
-    g.chat = [];
-    g.visits = [];
-    g.linkClicks = [];
-    g.clientErrors = [];
-    clientErrors._setErrorList([]);
-    expect(postChat('对账发言').res.code).toBe(200);
-    store.recordVisit(mkReq('203.0.113.71', {}, ua('par')), 'vid-parity', null);
-    expect(postClick({ link: 'L', url: 'https://e.com', pos: { x: 1, y: 1, z: 1 } }).code).toBe(
-      200
-    );
-    track.flushTrack();
-    expect(postTrackError({ msg: 'boom', src: 'a.js', line: 3 }).code).toBe(200);
-    expect(reportClientError({ type: 'js', message: '聚合错', source: 's.js' }).code).toBe(200);
-    await store.saveGateData();
-    expect(fs.existsSync(TMP_ERRORS)).toBe(true);
-    expect(fs.existsSync(TMP_JSON)).toBe(true);
-  }
-
-  it('一致 ⇒ 退出码 0', async () => {
-    await makeBothSidesAgree();
-    const out = runParity();
-    expect(out.out).toContain('结果: 一致');
-    expect(out.status).toBe(0);
-  });
-
-  it('表缺行 ⇒ 退出码 1(是"有差异",不是"无法比对")', async () => {
-    await makeBothSidesAgree();
-    repoChat.removeAll(); // 制造"源有、表没有"
-    const out = runParity();
-    expect(out.status).toBe(1);
-    expect(out.out).toContain('有差异');
-    expect(out.out).toContain('chat_messages');
-  });
-
-  it('表比源多(条数上限之外的历史行)⇒ 仍判 0,只报信息', async () => {
-    await makeBothSidesAgree();
-    // 灌 200 条:源数组 MAX_MSG=100 会挤掉最旧的,表不受条数上限约束(只受保留期)
-    const many = [];
-    for (let i = 0; i < 200; i++) many.push({ n: 'a', t: '挤出去的' + i, ts: NOW - 10 * DAY + i });
-    repoChat.insertMany(many);
-    const out = runParity();
-    expect(out.status).toBe(0);
-    expect(out.out).toMatch(/表多 \d+ 行/);
-  });
-
-  it('连不上库 / 表还没建 / SQLite 未启用 ⇒ 退出码 2', async () => {
-    await makeBothSidesAgree();
-    // (a) 库文件读不到
-    const missing = runParity({ SQLITE_PATH: path.join(tmpDir, 'nope', 'none.db') });
-    expect(missing.status).toBe(2);
-    expect(missing.out).toContain('无法比对');
-    // (b) USE_SQLITE=0 ⇒ 没有可比的东西
-    const off = runParity({ USE_SQLITE: '0' });
-    expect(off.status).toBe(2);
-    expect(off.out).toContain('SQLite 未启用');
-    // (c) 库能打开、快照读得出,但影子表没建(迁移从未跑过)
-    const bare = path.join(tmpDir, 'bare.db');
-    const Database = require('better-sqlite3');
-    const fresh = new Database(bare);
-    fresh.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
-    fresh
-      .prepare("INSERT INTO kv (key, value) VALUES ('gateData', ?)")
-      .run(JSON.stringify({ chat: [], visits: [] }));
-    fresh.close();
-    const noTables = runParity({ SQLITE_PATH: bare });
-    expect(noTables.status).toBe(2);
-    expect(noTables.out).toContain('表尚未建立');
-  });
-});
+// ⑦ 已退役(2026-11-18 G2):对账脚本 scripts/admin/table-parity.cjs 随 B5 拆双轨退役——
+// 真表是四热集合唯一权威,数组侧只是 json/kv 旁路滞后副本,"源 vs 表对账"失去对象。
+// 脚本与本段四种退出码测试一并移除(git 历史可恢复);⑧形状差测试钉的是真表永久性质,保留。
 
 // =====================================================================
 // ⑧ 线上第一次真数据对账暴露的两处形状差(2026-10-13)

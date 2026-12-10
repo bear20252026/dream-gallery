@@ -8,6 +8,7 @@ const { cam, rnd, bounds, jT, jB, onC3D, zoomOut, OL, OR, OT, OBE, OBR, IL, IR, 
 import { mapCanvas, bUnmap, isBig, toggleBig, drawMap } from './minimap.js';
 import { tt } from '../shared/story-text.mjs';
 import { i18nText, i18nAttr } from '../ui/i18n-dom.js'; // 界面文字中英切换(2026-10-03)
+import { isZoomed } from '../gallery/painting-zoom.js'; // L2:放大状态只经显式接口读,不碰总线
 
 // ===================== 移动状态机(2026-08-01) =====================
 import { StateMachine } from '../player/StateMachine.js';
@@ -24,7 +25,10 @@ ctx.player.playerSM = playerSM; // 供外部查询当前状态(2026-09-18 收编
 // 改这一个常量即同时生效:①首次出生 ②跌出世界兜底 ③⌂ 一键回家
 // 2026-11-13 首屏构图:yaw 166° 面朝画廊拱门与牌子同框(建筑中心 (0,8)),
 // 替代原先 135° 的空白沙地朝向;pitch 0.85 仰面醒来不变。
-const SPAWN = { x: -3.5, z: 70.5, yaw: (166 * Math.PI) / 180, pitch: 0.85 };
+// 2026-11-16 主人报「出生点被困在飞机中」:锦鲤飞船(scale .55)视觉包络约 37m 长,
+// 远大于碰撞盒;旧点(-3.5,70.5)与(-2,69)都埋进鲤身。移到包络东侧开阔地(10,70),
+// 垂距≥15m,朝向不变(166° 面画廊)。
+const SPAWN = { x: 10, z: 70, yaw: (166 * Math.PI) / 180, pitch: 0.85 };
 const pl = {
   p: new THREE.Vector3(SPAWN.x, EYE_HEIGHT, SPAWN.z), // 出生眼高(首帧 tickPhysics 会按地形校正)
   y: SPAWN.yaw,
@@ -151,7 +155,10 @@ let jumpHold = false,
 let descendHold = false,
   descendPressed = false;
 function tickPhysics(dt) {
-  ctx._jumpHold = jumpHold; // 暴露给状态机(ctx.player 被 aliasNS 冻结,不能加属性)
+  // K1(2026-11-18):原写 ctx._jumpHold 是死写点(全仓零读者),而状态机读的是
+  // ctx.player.jumpHold(白名单正门早有位)——恒 undefined ⇒ GlidingState 转移从未触发。
+  // 归位正门:物理权威仍是 player-physics 纯函数,状态机由此获得真实输入(动画/查询轨)。
+  ctx.player.jumpHold = jumpHold;
   // 多世界切割(2026-09-06):非主世界零重力零碰撞——主世界物理整套短路。
   // 跳跃键转交太空:按下瞬间 boostT 爆发(跳跃感),按住 spaceUp 持续上升,
   // 由 planets.js 太空移动分支消费。此前重力先拉、太空再清零,上升有下坠感。
@@ -302,7 +309,7 @@ let mDg = false,
   cDY = 0,
   cT = 0;
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && ctx.gallery.zG) zoomOut();
+  if (e.key === 'Escape' && isZoomed()) zoomOut();
 });
 // 鼠标拖拽旋转视角:第一人称转玩家朝向,第三人称环绕角色(不转角色)
 document.addEventListener('mousemove', (e) => {

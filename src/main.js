@@ -28,6 +28,7 @@ import { createWitnessCard } from './ui/witness-card.js'; // witness cards for 3
 import { createChapterMap } from './ui/chapter-map.js'; // 章节地图 + 存档码(2026-10-03)
 import { createStarMap } from './ui/star-map.js'; // 星图:点星飞过去(2026-10-04)
 import { createVoyage } from './ui/voyage.js'; // 旅途卡:一夜接一夜(2026-10-04)
+import { createVoyageScenes } from './ui/voyage-scenes.js'; // 星之旅程四幕放映(2026-11-15,轻量 DOM 不拖 three)
 import { createJourneySystem } from './core/journey-system.js'; // 原著旅途交互与观察手札，组合根统一装配
 // ↓ 这 7 个模块原先是**静态** import(原 32-36、38、40 行),是入口 chunk 里 three(895KB / gzip 231KB)
 //   的唯一来源:静态边 ⇒ 它们进了 index.html 的模块图 ⇒ 闸门/电影那条根本不需要 3D 的路径也得先付
@@ -148,6 +149,7 @@ let preloadPromise = null; // 预加载记忆化:并发调用(onEnter 与 startW
 // ②resize 是匿名箭头且无从移除。现收拢成 teardownWorldWiring()(探针/HMR 的显式出口,
 // 不自造新生命周期:生产是整页刷新式应用,这条路径只服务可重装配的正确性)。
 let _unregisterRootTick = null;
+let _unregisterSmTick = null; // R6:状态机 tick 同款防双份(原匿名注册丢弃 unregister)
 let _resizeBound = false;
 function onWindowResize() {
   const { cam, rnd } = ctx.scene;
@@ -159,19 +161,39 @@ function onWindowResize() {
   cam.updateProjectionMatrix();
   if (ctx.scene.resizePostProcessing) ctx.scene.resizePostProcessing(w, h);
 }
+// 2026-11-18 E2:世界期模块的退订钩注册表——paintings/audio-manager 等一次性装配模块
+// 把订阅退订函数挂进来,重装配前统一摘除(此前模块级订阅丢弃 off,二次装配叠双份回调)。
+const _worldTeardownHooks = new Set();
+expose('onWorldTeardown', (fn) => {
+  if (typeof fn === 'function') _worldTeardownHooks.add(fn);
+  return () => _worldTeardownHooks.delete(fn);
+});
 function teardownWorldWiring() {
   if (_unregisterRootTick) {
     _unregisterRootTick();
     _unregisterRootTick = null;
   }
+  if (_unregisterSmTick) {
+    _unregisterSmTick();
+    _unregisterSmTick = null;
+  }
   if (_resizeBound) {
     window.removeEventListener('resize', onWindowResize);
     _resizeBound = false;
+  }
+  for (const fn of [..._worldTeardownHooks]) {
+    try {
+      fn();
+    } catch (e) {
+      console.warn('[teardown] 世界退订钩抛错(不阻断其余):', e && e.message);
+    }
+    _worldTeardownHooks.delete(fn);
   }
 }
 expose('teardownWorldWiring', teardownWorldWiring); // 显式出口:window.__teardownWorldWiring()
 expose('worldWiringState', () => ({
   rootTick: !!_unregisterRootTick,
+  smTick: !!_unregisterSmTick,
   resize: _resizeBound,
   disposed: compositionRoot.isDisposed(),
 })); // 自检用:两套接线是否在挂 + 组合根是否已 dispose
@@ -213,19 +235,23 @@ async function preloadWorld() {
     // ===================== 后处理管线初始化(2026-08-22) =====================
     const pp = await import('./scene/postprocessing.js'); // 已在上方链加载,此处取缓存
     pp.initPostProcessing(rnd, s, cam);
-    ctx.scene.renderPostProcessing = pp.renderPostProcessing;
+    // I2:renderPostProcessing 唯一写方=core/scene-manager.js(syncCtx 世界切换 + provideMainPost 门面)。
+    // 此处不再直写;注入在下方统一走 provideMainPost(它覆盖 manager 已建/未建两种时序)。
     ctx.scene.resizePostProcessing = pp.resizePostProcessing;
     // 2026-11-12 画质修复:画质档变化时必须同步 composer 的 pixelRatio,
     // 否则后处理缓冲与画布分辨率错位 ⇒ 越降档越糊(LoopManager._applyPixelRatio 调它)。
     ctx.scene.syncPostProcessingPixelRatio = pp.syncPostProcessingPixelRatio;
-    ctx.scene.setAtmosphere = pp.setAtmosphere; // 氛围参数(Bloom/曝光),供昼夜与画质档调用
+    // 2026-11-18 G1:氛围别名指向中央仲裁的基准层入口(形状不变,light-mood 零改动)。
+    // 场景接管(锦鲤飞行/展厅)走 pushAtmosphereOverride,不再与昼夜层抢后写覆盖。
+    const atmos = await import('./scene/atmosphere-arbiter.js');
+    ctx.scene.setAtmosphere = atmos.applyBase;
     // 2026-11-13 首屏兜底清理挂到 finishIntro()(影片交棒完成处),**不能挂在这里**:
     // 影片是在世界加载之后才播的(见下方 playOpeningFilm),本行执行时影片还没开始,
     // 在此立刻清会把正在播的影片误杀。真实浏览器首屏曾残留相框/纸飞机/暗层
     // (fFrame/fPlaneDom/fDark)把主世界染成灰白老照片,故在交棒后再兜一次。
     // 多世界:把主世界后处理管线注入 SceneManager(切世界时由它接管挂/摘)
-    if (ctx.scene.worldManager && ctx.scene.worldManager.setMainPost)
-      ctx.scene.worldManager.setMainPost(pp.renderPostProcessing);
+    const { provideMainPost } = await import('./core/scene-manager.js');
+    provideMainPost(pp.renderPostProcessing);
     compositionRoot.register(createPerfMonitorSystem({ renderer: rnd }));
     initSentry();
     compositionRoot.register(
@@ -278,6 +304,7 @@ async function preloadWorld() {
     compositionRoot.register(createWitnessCard());
     compositionRoot.register(createChapterMap());
     compositionRoot.register(createVoyage());
+    compositionRoot.register(createVoyageScenes()); // 星之旅程四幕放映(2026-11-15)
     compositionRoot.register(createStarMap());
     compositionRoot.register(createStoryMusic());
     // 可驾驶 Piper PA-18(2026-10-03):坠机点旁的真飞机。物理核 src/scene/plane-physics.mjs(26 项单测),
@@ -301,7 +328,9 @@ async function preloadWorld() {
     // 玩家状态机:世界就绪后初始化为空闲状态
     const { IdleState } = await import('./player/states/PlayerStates.js');
     ctx.player.playerSM.change(new IdleState());
-    ctx.onTick(function (dt) {
+    // R6:接住 unregister 并在重装配前摘旧的(与 rootTick 同纪律;原丢弃 ⇒ 二次装配叠双份 SM tick)
+    if (_unregisterSmTick) _unregisterSmTick();
+    _unregisterSmTick = ctx.onTick(function (dt) {
       ctx.player.playerSM.tick(dt);
     });
 

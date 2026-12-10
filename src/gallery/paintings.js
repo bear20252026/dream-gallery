@@ -2,9 +2,9 @@
 // 2026-09-03:原「白板作品固定展示区」(户外 z=47 玻璃墙 + 6 画位 + SSE 刷新)整套移除,
 //   白板 3D 入口已下线;whiteboard-*.png 的排除过滤仍保留,避免旧作品串挂到其他墙。
 import * as THREE from 'three';
-import { zoomIn, zoomOut, initPaintingZoom } from './painting-zoom.js';
+import { zoomIn, zoomOut, currentZoom, isZoomed, initPaintingZoom } from './painting-zoom.js';
 import { ctx } from '../ctx.js';
-import { onMediaChanged } from '../media-push.js'; // 服务端主动推送:后台增删照片/视频即同步新媒体墙(2026-08-29)
+import { onMediaFiles } from '../media-files.js'; // 共享媒体列表管道:单轮询+SSE+隐藏暂停,与晨光共用(2026-11-17 B7)
 import { P, V, AI_DESC, LINKS, VIDEO_WALL_SOURCES } from '../../data.js';
 import * as MR from '../shared/mediarules.mjs'; // 可见性决策表单一源(服务端 canServeMedia 同表,2026-07-28 深化④)
 import { withMemoryPrefix } from '../shared/memory-prefix.mjs'; // 配文前缀单一源(2026-09-24 抽出)
@@ -359,25 +359,25 @@ ctx.gallery.hangOne = hangOne;
 // dynAdded:本机制动态上墙的 URL 集合,用于增量同步(新增挂上/删除移除,不重排已有挂画)
 const dynAdded = new Set();
 const knownStatic = new Set(P.concat(V, VIDEO_WALL_SOURCES));
-fetch('/api/files', { cache: 'no-store' })
-  .then(function (r) {
-    return r.json();
-  })
-  .then(function (d) {
-    const newP = (d.photos || [])
-      .map(function (f) {
-        return f.url.slice(1);
-      })
-      .filter(function (u) {
-        return !knownStatic.has(u) && !/^photos\/whiteboard-/i.test(u);
-      });
-    const newV = (d.videos || [])
-      .map(function (f) {
-        return f.url.slice(1);
-      })
-      .filter(function (u) {
-        return !knownStatic.has(u);
-      });
+// 2026-11-17 B7:首次上墙与增量同步统一走共享媒体列表管道(onMediaFiles),
+// 与晨光留影共用一个 45s 轮询 + 一个 SSE 订阅 + 一处隐藏暂停,不再各自拉 /api/files。
+// firstSync 区分首次(批量 hangPaintings)与增量(逐个 hangOne,不重排已有)。
+let firstSync = true;
+function applyMediaFiles(d) {
+  const photos = (d.photos || []).map(function (f) {
+    return f.url.slice(1);
+  });
+  const videos = (d.videos || []).map(function (f) {
+    return f.url.slice(1);
+  });
+  if (firstSync) {
+    firstSync = false;
+    const newP = photos.filter(function (u) {
+      return !knownStatic.has(u) && !/^photos\/whiteboard-/i.test(u);
+    });
+    const newV = videos.filter(function (u) {
+      return !knownStatic.has(u);
+    });
     for (let i = newP.length - 1; i >= 0; i--) {
       aM.unshift({ u: newP[i], d: '新上传的照片' });
       dynAdded.add(newP[i]);
@@ -387,10 +387,52 @@ fetch('/api/files', { cache: 'no-store' })
       dynAdded.add(newV[i]);
     }
     hangPaintings();
-  })
-  .catch(function () {
-    hangPaintings();
+    return;
+  }
+  // 增量同步:后台增删照片/视频后游戏内实时跟随;只增删对应挂画,不重排已有
+  const nowSet = new Set(photos.concat(videos));
+  // 1) 后台已删除 → 游戏内移除
+  for (const u of Array.from(dynAdded)) {
+    if (!nowSet.has(u)) {
+      removePaintByUrl(u);
+      const ai = aM.findIndex(function (am) {
+        return am.u === u;
+      });
+      if (ai >= 0) aM.splice(ai, 1);
+      dynAdded.delete(u);
+    }
+  }
+  // 2) 新上传 → 挂上(空位挂,不重排)
+  const newP = photos.filter(function (u) {
+    return !knownStatic.has(u) && !dynAdded.has(u) && !/^photos\/whiteboard-/i.test(u);
   });
+  const newV = videos.filter(function (u) {
+    return !knownStatic.has(u) && !dynAdded.has(u);
+  });
+  for (let i = newP.length - 1; i >= 0; i--) {
+    const u = newP[i];
+    dynAdded.add(u);
+    aM.unshift({ u: u, d: '新上传的照片' });
+    hangOne(u, '新上传的照片');
+  }
+  for (let i = newV.length - 1; i >= 0; i--) {
+    const u = newV[i];
+    dynAdded.add(u);
+    aM.unshift({ u: u, d: '新上传的视频' });
+    hangOne(u, '新上传的视频');
+  }
+}
+// 订阅共享管道;onError 保真原 fallback:首次拉取失败仍挂静态画
+// 2026-11-18 E2:接住 off 挂世界退订钩——重装配前摘除,不再叠双份回调(原丢弃 off)。
+const offPaintingsMedia = onMediaFiles(applyMediaFiles, function () {
+  if (firstSync) {
+    firstSync = false;
+    hangPaintings();
+  }
+});
+if (typeof window !== 'undefined' && window.__onWorldTeardown) {
+  window.__onWorldTeardown(offPaintingsMedia);
+}
 // 按 URL 移除动态上墙的挂画(含视频清理),用于后台删除后游戏内同步消失
 function removePaintByUrl(url) {
   const idx = paintGroups.findIndex(function (g) {
@@ -422,70 +464,9 @@ function removePaintByUrl(url) {
   if (ii >= 0) iG.splice(ii, 1);
   paintGroups.splice(idx, 1);
 }
-// 新媒体墙增量同步(2026-08-29):后台增删照片/视频后,游戏内实时跟随;只增删对应挂画,不重排已有
-function syncNewMedia() {
-  fetch('/api/files', { cache: 'no-store' })
-    .then(function (r) {
-      return r.json();
-    })
-    .then(function (d) {
-      const photos = (d.photos || []).map(function (f) {
-        return f.url.slice(1);
-      });
-      const videos = (d.videos || []).map(function (f) {
-        return f.url.slice(1);
-      });
-      const nowSet = new Set(photos.concat(videos));
-      // 1) 后台已删除 → 游戏内移除
-      for (const u of Array.from(dynAdded)) {
-        if (!nowSet.has(u)) {
-          removePaintByUrl(u);
-          const ai = aM.findIndex(function (am) {
-            return am.u === u;
-          });
-          if (ai >= 0) aM.splice(ai, 1);
-          dynAdded.delete(u);
-        }
-      }
-      // 2) 新上传 → 挂上(空位挂,不重排)
-      const newP = photos.filter(function (u) {
-        return !knownStatic.has(u) && !dynAdded.has(u) && !/^photos\/whiteboard-/i.test(u);
-      });
-      const newV = videos.filter(function (u) {
-        return !knownStatic.has(u) && !dynAdded.has(u);
-      });
-      for (let i = newP.length - 1; i >= 0; i--) {
-        const u = newP[i];
-        dynAdded.add(u);
-        aM.unshift({ u: u, d: '新上传的照片' });
-        hangOne(u, '新上传的照片');
-      }
-      for (let i = newV.length - 1; i >= 0; i--) {
-        const u = newV[i];
-        dynAdded.add(u);
-        aM.unshift({ u: u, d: '新上传的视频' });
-        hangOne(u, '新上传的视频');
-      }
-    })
-    .catch(function (e) {
-      // 增量同步失败:下轮 45s 重试;补 warn 留痕(2026-11-11 空 catch 复核:可疑级,对照 quizgate 轮询口径)
-      console.warn('[paintings] 新媒体墙增量同步失败,待下轮重试', e);
-    });
-}
-// 每 45s 增量同步一次新媒体墙(晨光/白板/音乐各自有同步);标签页隐藏时暂停(终审 TOP2)
-let syncTimer = setInterval(syncNewMedia, 45000);
-document.addEventListener('visibilitychange', function () {
-  if (document.hidden) {
-    clearInterval(syncTimer);
-  } else {
-    syncNewMedia();
-    syncTimer = setInterval(syncNewMedia, 45000);
-  }
-});
-// 服务端主动推送:后台增删照片/视频 → 立即同步新媒体墙(不等轮询)
-onMediaChanged(function (d) {
-  if (!d || d.dir === 'photos' || d.dir === 'videos') syncNewMedia();
-});
+// 2026-11-17 B7:原 syncNewMedia + 45s 定时器 + 隐藏暂停 + onMediaChanged 订阅整套移除,
+// 统一由共享媒体列表管道(media-files.js)驱动 applyMediaFiles(见上)。单轮询+SSE+隐藏暂停,
+// 与晨光留影共用,不再各自拉 /api/files。removePaintByUrl 仍被 applyMediaFiles 增量分支调用。
 
 // ===== 3D原位放大系统（平滑飞出动效 + 景深虚化 + 物理摇晃）=====
 // ray/mP2 由 scene.js 创建并经 ctx 共享
@@ -500,7 +481,7 @@ function onC3D(e) {
   // iG 是主世界交互物登记册,three 射线不要求对象在当前渲染场景里,
   // 不守卫会在小世界隔空点响琴声/放大画框(污染主场景)/打开外链
   if ((ctx.scene.activeWorld || 'main') !== 'main') {
-    if (ctx.gallery.zG) zoomOut();
+    if (isZoomed()) zoomOut();
     return;
   }
   let cx, cy;
@@ -516,7 +497,7 @@ function onC3D(e) {
   ray.setFromCamera(mP2, cam);
   const hs = ray.intersectObjects(iG, true);
   if (hs.length === 0) {
-    if (ctx.gallery.zG) zoomOut(ctx.gallery.zG);
+    if (isZoomed()) zoomOut(currentZoom());
     return;
   } // 点空白=关闭放大(退出普查 2026-07-26)
   if (hs.length > 0) {
@@ -575,7 +556,8 @@ function onC3D(e) {
     }
     if (cg.userData && cg.userData.isPainting && !cg.userData.empty) {
       // 空框(图库隐藏帧)不可点,不放大
-      if (ctx.gallery.zG && ctx.gallery.zG !== cg) zoomOut(ctx.gallery.zG, true); // 切换放大对象:旧的直接复位,避免动画竞态卡死
+      const z = currentZoom();
+      if (z && z !== cg) zoomOut(z, true); // 切换放大对象:旧的直接复位,避免动画竞态卡死
       if (!cg.userData.zoomed) {
         zoomIn(cg);
       } else {
@@ -605,7 +587,7 @@ function onC3D(e) {
       }
     }
   }
-  if (ctx.gallery.zG) zoomOut();
+  if (isZoomed()) zoomOut();
 }
 
 // 显示/隐藏AI文字面板(2026-07-26《B612灵鉴》:配文统一加前缀「B612 替你记得：」,AI=B612的记忆回声)
@@ -661,4 +643,4 @@ setInterval(function () {
 
 initPaintingZoom({ s, cam, lerp, THREE, captionAllowed, showAI, hideAI });
 Object.assign(ctx.gallery, { onC3D, zoomOut });
-ctx.gallery.zoomIn = zoomIn; // 2026-09-18 收编登记册
+// zoomIn 不再挂总线:全仓无消费者(paintings.js 自己 import 直接用),是死挂载。

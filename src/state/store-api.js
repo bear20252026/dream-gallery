@@ -1,6 +1,6 @@
 // store-api.js — 存档深模块·纯持久化层(2026-08-29 自 store.js 拆出)
 // 拆分目的:本文件**不依赖 ctx.js**,使独立页面入口(如 lobby.html → src/room/lobby.js)
-// 也能复用同一套存档语义,而不必把整个 ctx.js(GameLoop/实体注册表/输入管理器/8 个命名空间)
+// 也能复用同一套存档语义,而不必把整个 ctx.js(实体注册表/输入管理器/7 个命名空间)
 // 拖进轻量页面。store.js 仅负责把本 api 挂到 ctx.ui.store。
 //
 // 深模块:42 把 localStorage 钥匙在此登记造册(SCHEMA),键名字符串只出现在本文件。
@@ -89,6 +89,8 @@ const SCHEMA = {
   kunlunVer: { key: 'kunlunVer', type: 'str' }, // 存档版本迁移标记(index.html 开机块写入,先于一切模块)
   uiFold: { key: 'b612UiFold', type: 'json' }, // 大站位 UI 收纳状态(questHud 折叠等)
   journeyMemories: { key: 'b612JourneyMemories', type: 'json' }, // 旅途观察手札；只存已完成的回忆
+  // 星之旅程四幕放映进度(2026-11-15):{done:[actId]}。未登记键 setJson 会抛,必须在此登记。
+  voyageScenes: { key: 'b612VoyageScenes', type: 'json' },
   journeyTaskCheckpoint: { key: 'b612JourneyTaskCheckpoint', type: 'json' }, // 当前任务内的观察点与时间刻度
   homeMemoryStep: { key: 'b612HomeMemoryStep', type: 'num' }, // 家的四站；完成互动后才保存
   kingMemoryStep: { key: 'b612KingMemoryStep', type: 'num' }, // 国王对白/互动的六段检查点
@@ -106,6 +108,8 @@ const SCHEMA = {
   witness: { key: 'b612Witness', type: 'json' },
   // 玩家关掉了剧情背景音乐(右下「音乐」钮;ui/story-music.js)
   musicOff: { key: 'b612MusicOff', type: 'flag' },
+  // 星之旅程:到过 B612 的持久标记(ui/voyage-scenes.js 世界切换时写,防重登重复自动开幕)
+  voyageB612: { key: 'b612VoyageB612Seen', type: 'flag' },
   // 温柔度测试最近一次作答(gate/quiz.js 的两条路共用:DOM 面板与 3D 墙面面板)。
   // 只记录、不分支(与 witness 同一口径 —— 眼下没有玩法读它,读它之前先想清楚给谁看)。
   gentleTest: { key: 'b612GentleTest', type: 'json' },

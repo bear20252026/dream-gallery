@@ -29,6 +29,8 @@
 //   `any` 比这一刀之前的 `unknown` 更糟(unknown 至少让每个读数点报一条,any 让所有读数点失去检查)。
 //   所以 typeof import 这条路必须配一个"绑定名/导出确实在"的钉子,不能只信编译器。
 import { describe, it, expect } from 'vitest';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -295,19 +297,156 @@ describe('批次6-4 eternalHandlers:值签名照派发契约写,不照某个 han
     expect(raw).toBe('Record<string, (cg: Object3D) => void>');
   });
 
-  it('五个注册者参数最多一个、有的必须叫 cg,且各自都配了 delete 收手', () => {
-    const regs = scan(/^ctx\.kunlun\.eternalHandlers\.(\w+)\s*=\s*function\s*\(([^)]*)\)\s*\{?/);
+  // 2026-11-17 C8 收编:散写形态(键赋值+delete)改为 owner 注册 API。
+  // 断言语义不变:键集恰为五个/参数≤1且名叫cg/注册必配 off 收手;另钉散写形态绝迹。
+  it('五个注册者经 registerEternalHandler 注册,参数最多一个、有的必须叫 cg,且各自都配了 off 收手', () => {
+    const regs = scan(/registerEternalHandler\('(\w+)',\s*function\s*\(([^)]*)\)\s*\{?/);
     const keys = regs.map((r) => r.match[1]).sort();
     expect(keys).toEqual(['chime', 'fireplace', 'resetview', 'snowwin', 'spiritmark']);
     for (const r of regs) {
       const ps = paramsOf(r.match[2]);
       expect(ps.length).toBeLessThanOrEqual(1);
       if (ps.length === 1) expect(ps[0].name).toBe('cg');
-      const off = read(r.rel).match(
-        new RegExp(`delete ctx\\.kunlun\\.eternalHandlers\\.${r.match[1]}`)
+      // off 配对:注册句柄 const offXxx = registerEternalHandler(...) 且拆场调用 offXxx()
+      const handle = read(r.rel).match(
+        new RegExp(`const (off\\w+)\\s*=\\s*registerEternalHandler\\('${r.match[1]}'`)
       );
-      if (!off) throw new Error(`${r.rel} 注册了 ${r.match[1]} 但没有 delete —— 拆场景会留活引用`);
+      if (!handle)
+        throw new Error(`${r.rel} 注册 ${r.match[1]} 没接住 off 句柄 —— 拆场景会留活引用`);
+      const called = read(r.rel).match(new RegExp(`${handle[1]}\\(\\)`));
+      if (!called) throw new Error(`${r.rel} 注册了 ${r.match[1]} 但没调用 ${handle[1]}() 收手`);
     }
+  });
+
+  it('散写形态绝迹:除 owner(eternal-handlers.js)外,任何文件不得直写 eternalHandlers 表', () => {
+    const writes = scan(
+      /ctx\.kunlun\.eternalHandlers\s*=|ctx\.kunlun\.eternalHandlers\.\w+\s*=|delete ctx\.kunlun\.eternalHandlers\./
+    );
+    const rogue = writes.filter((w) => w.rel !== 'src/kunlun/eternal-handlers.js');
+    expect(rogue.map((w) => `${w.rel}:${w.line}`)).toEqual([]);
+  });
+});
+
+// 2026-11-18 E1:C8 收尾欠账——dayTimeSource/groundOverride 两属性的单一 owner 此前只靠
+// 人工 grep,无测试钉死,回潮无告警。这里补上(与 eternalHandlers 同款"散写绝迹"口径)。
+describe('批次6-4b dayTimeSource/groundOverride:单一 owner 钉死(C8 欠账补)', () => {
+  it('dayTimeSource 写入方只许 time-shift.js(owner),其他文件一律经 lockDayAt/shiftDayTo 接口', () => {
+    // 注释里的教学示例(loop-manager:365 "经 ctx.media.dayTimeSource = () => 12 覆盖")不算写:
+    // 行首 // 或 * 开头的整行注释剔除,只钉真代码。
+    const writes = scan(/ctx\.media\.dayTimeSource\s*=/).filter(
+      (w) => !/^\s*(\/\/|\*|\/\*)/.test(w.text)
+    );
+    const rogue = writes.filter((w) => w.rel !== 'src/scene/time-shift.js');
+    expect(rogue.map((w) => `${w.rel}:${w.line}`)).toEqual([]);
+    expect(writes.length).toBeGreaterThan(0); // owner 自己必须在写(判据不空转)
+  });
+
+  it('groundOverride 写入方只许 ground-resolver.js(合成别名),四模块经 addGroundLayer 注册', () => {
+    const writes = scan(/ctx\.kunlun\.groundOverride\s*=/);
+    const rogue = writes.filter((w) => w.rel !== 'src/shared/ground-resolver.js');
+    expect(rogue.map((w) => `${w.rel}:${w.line}`)).toEqual([]);
+    expect(writes.length).toBeGreaterThan(0);
+    // 四个层注册方都必须经 addGroundLayer 且接住 off(防"注册了不收手"回潮)
+    const regs = scan(/const (off\w+)\s*=\s*addGroundLayer\(/);
+    const byFile = new Map(regs.map((r) => [r.rel, r.match[1]]));
+    for (const rel of [
+      'src/kunlun/eternal.js',
+      'src/kunlun/planets.js',
+      'src/kunlun/resetview.js',
+    ]) {
+      const h = byFile.get(rel);
+      if (!h) throw new Error(`${rel} 没有经 addGroundLayer 注册地面层`);
+      if (!read(rel).match(new RegExp(`${h}\\(\\)`)))
+        throw new Error(`${rel} 注册了地面层但没调用 ${h}() 收手`);
+    }
+    // museum 是运行时接管:takeGround/giveGroundBack 包装,两函数都必须在且被调用
+    const m = read('src/museum/museum.js');
+    expect(m).toMatch(/function takeGround\(\)/);
+    expect(m).toMatch(/function giveGroundBack\(\)/);
+    expect(m).toMatch(/takeGround\(\);/);
+    expect(m).toMatch(/giveGroundBack\(\);/);
+  });
+});
+
+// 2026-11-18 G1:氛围仲裁收编后钉死散写绝迹——场景接管只许 pushAtmosphereOverride,
+// 直调 setAtmosphere 只许昼夜基准层(light-mood 经 ctx.scene.setAtmosphere 别名=applyBase)。
+describe('批次6-4c setAtmosphere:场景接管经中央仲裁,散写绝迹(G1)', () => {
+  it('直调 setAtmosphere 只许 light-mood(基准层);koi/eternal 等接管方一律经 pushAtmosphereOverride', () => {
+    const calls = scan(/\.setAtmosphere\s*\(/).filter((w) => !/^\s*(\/\/|\*|\/\*)/.test(w.text));
+    const rogue = calls.filter((w) => w.rel !== 'src/scene/desert/light-mood.js');
+    expect(rogue.map((w) => `${w.rel}:${w.line}`)).toEqual([]);
+    expect(calls.length).toBeGreaterThan(0); // 基准层必须在调(判据不空转)
+  });
+
+  it('ctx.scene.setAtmosphere 赋值只许 main.js 接线到仲裁 applyBase(不许再接裸 pp.setAtmosphere)', () => {
+    const m = read('src/main.js');
+    expect(m).toMatch(/ctx\.scene\.setAtmosphere\s*=\s*atmos\.applyBase/);
+    const assigns = scan(/ctx\.scene\.setAtmosphere\s*=/).filter(
+      (w) => !/^\s*(\/\/|\*|\/\*)/.test(w.text)
+    );
+    expect(assigns.map((w) => w.rel)).toEqual(['src/main.js']);
+  });
+
+  it('两个接管方(koi-flight/hall)都经 pushAtmosphereOverride 且 off 配对收手', () => {
+    const regs = scan(/pushAtmosphereOverride\('([\w-]+)'/);
+    const names = regs.map((r) => r.match[1]).sort();
+    expect(names).toEqual(['hall', 'koi-flight']);
+    // koi:saved.offAtmos 接住,下机与 dispose 都调 off
+    const k = read('src/scene/koi-ship.js');
+    expect(k).toMatch(/saved\.offAtmos\s*=\s*pushAtmosphereOverride\('koi-flight'/);
+    expect(k.match(/saved\.offAtmos\(\)/g).length).toBeGreaterThanOrEqual(2); // 下机还原+dispose兜底
+    // eternal:offHallAtmos 接住,离厅调 off
+    const e = read('src/kunlun/eternal.js');
+    expect(e).toMatch(/offHallAtmos\s*=\s*pushAtmosphereOverride\('hall'/);
+    expect(e).toMatch(/offHallAtmos\(\)/);
+    // 每帧压住 workaround 必须绝迹(仲裁后不需要)
+    expect(e).not.toMatch(/if \(hallMoodOn\) ctx\.scene\.setAtmosphere/);
+  });
+});
+
+// H1:锦鲤天空/太阳/环境灯/云抽 koi-env.js。钉死拆分不回退:
+// 编排层不许再长回天空实现;setSun 单一定义在 koi-env;水面 uSunDir 与 env 共享同一实例。
+describe('批次6-6 koi-env:天空子系统单一归属,编排层只组装(H1)', () => {
+  it('setSun/buildSky 定义只在 koi-env.js;koi-ship 只解构使用', () => {
+    const defs = scan(/function (setSun|buildSky|buildLights|buildClouds)\s*\(/);
+    expect(defs.map((w) => w.rel).filter((r, i, a) => a.indexOf(r) === i)).toEqual([
+      'src/scene/koi-env.js',
+    ]);
+    const k = read('src/scene/koi-ship.js');
+    // 格式无关:pre-commit prettier 会把长参数列表折行(批次6-7 曾因此假红),\s+ 兼容两种形态
+    expect(k).toMatch(
+      /const env = createKoiEnv\(\{\s*voxCore,\s*scene,\s*koiGroup,\s*cloudGroup,\s*matSoft,\s*updaters,?\s*\}\)/
+    );
+    expect(k).toMatch(/const \{ setSun, buildSky, buildLights, buildClouds, sunDir \} = env/);
+    // 天空实现细节绝迹于编排层(防拆分回退)
+    expect(k).not.toMatch(/skyMat|sunDisc|radialTexture|cloudCluster/);
+  });
+
+  it('applyEnv 沙漠灯判定用 env.sunLight 实时 getter(buildLights 前 undefined 也安全)', () => {
+    const k = read('src/scene/koi-ship.js');
+    expect(k).toMatch(/o !== env\.sunLight/);
+    const e = read('src/scene/koi-env.js');
+    expect(e).toMatch(/get sunLight\(\)/);
+  });
+});
+
+// H2:花瓣粒子/鹤群抽 koi-ambient.js。同 H1 纪律:单一归属+编排层细节绝迹;
+// blossomEmitters 必须同引用注入(buildTrees 填、respawnPetal 读,拷一份就断时序)。
+describe('批次6-7 koi-ambient:装饰子系统单一归属,发射点同引用(H2)', () => {
+  it('buildPetals/buildCranes/makeCrane/respawnPetal 定义只在 koi-ambient.js', () => {
+    const defs = scan(/function (buildPetals|buildCranes|makeCrane|respawnPetal)\s*\(/);
+    expect(defs.map((w) => w.rel).filter((r, i, a) => a.indexOf(r) === i)).toEqual([
+      'src/scene/koi-ambient.js',
+    ]);
+    const k = read('src/scene/koi-ship.js');
+    // 格式无关:prettier 折行兼容(H2 提交时钩子折行曾致本断言假红)
+    expect(k).toMatch(
+      /const ambient = createKoiAmbient\(\{\s*voxCore,\s*root,\s*craneGroup,\s*matPetal,\s*blossomEmitters,\s*updaters,?\s*\}\)/
+    );
+    expect(k).toMatch(/const \{ buildPetals, buildCranes \} = ambient/);
+    // 装饰实现细节绝迹于编排层(防拆分回退);blossomEmitters 仍在编排层(buildTrees 填)
+    expect(k).not.toMatch(/makeCrane|respawnPetal|_dummy|petals/);
+    expect(k).toMatch(/blossomEmitters\.push/);
   });
 });
 
@@ -416,5 +555,141 @@ describe('批次6-7 地板(第十刀·批次0 起改成了"上限"而不是"等�
     if (n > CEILING)
       throw new Error(`基线被抬到 ${n} > 上限 ${CEILING} —— 新增的类型债要修,不是把数字改大`);
     expect(n).toBeLessThanOrEqual(CEILING);
+  });
+});
+
+// I2(2026-11-18):多写方收编。I1 登记册标出的 8 个 ⚠️ 里,4 个是真·第二写方(已收编),
+// 4 个是合法共写(在此逐个钉死语义与配对,防被误当违规收掉)。
+describe('批次6-8 多写方收编:违规共写绝迹,合法共写钉死(I2)', () => {
+  it('tickers 唯一 owner=ctx.js;loop.register 只消费不再兜底建表', () => {
+    const w = scan(/ctx\.tickers\s*=(?!=)/).filter((x) => !/^\s*(\/\/|\*|\/\*)/.test(x.text));
+    expect(w.map((x) => x.rel)).toEqual(['src/ctx.js']);
+    expect(read('src/core/loop.js')).not.toMatch(/if \(!ctx\.tickers\)/);
+  });
+
+  it('quizPassed 唯一默认 owner=player.js;答题门只消费通行证与下发分数线', () => {
+    const w = scan(/ctx\.player\.quizPassed\s*=(?!=)/).filter(
+      (x) => !/^\s*(\/\/|\*|\/\*)/.test(x.text)
+    );
+    expect(w.map((x) => x.rel)).toEqual(['src/scene/player.js']);
+    // 分数线仍归答题门(服务端单源),不被本次收编误伤
+    expect(read('src/gate/quizgate.js')).toMatch(/ctx\.player\.quizPassScore = d\.passScore/);
+  });
+
+  it('renderPostProcessing 唯一写方=scene-manager;main 经 provideMainPost 门面注入', () => {
+    const w = scan(/ctx\.scene\.renderPostProcessing\s*=(?!=)/).filter(
+      (x) => !/^\s*(\/\/|\*|\/\*)/.test(x.text)
+    );
+    expect(w.map((x) => x.rel).filter((r, i, a) => a.indexOf(r) === i)).toEqual([
+      'src/core/scene-manager.js',
+    ]);
+    const m = read('src/main.js');
+    expect(m).toMatch(/provideMainPost\(pp\.renderPostProcessing\)/);
+    // 门面必须覆盖 manager 未建时序(暂存+补注入),否则加载序一变就静默丢管线
+    const sm = read('src/core/scene-manager.js');
+    expect(sm).toMatch(/let pendingMainPost = null/);
+    expect(sm).toMatch(/if \(pendingMainPost\) \{\s*manager\.setMainPost\(pendingMainPost\)/);
+  });
+
+  it('spiritsState 唯一写方=spirits.js;星球版经 spiritsDecorate 装饰器(不捕获prev覆写)', () => {
+    // 判据取登记册扫描器(单一事实源):spiritsState 是 Object.assign 平铺注册,
+    // 直写正则扫不到 —— 两套口径会漂,统一以 ctx-registry 为准。
+    const { scan: scanCtx } = require('../../scripts/admin/ctx-registry.cjs');
+    const row = scanCtx().find((r) => r.key === 'kunlun.spiritsState');
+    expect(row && row.writers).toEqual(['src/kunlun/spirits.js']);
+    const p = read('src/kunlun/planets.js');
+    expect(p).not.toMatch(/const prevSpiritsState = ctx\.kunlun\.spiritsState/);
+    expect(p).toMatch(/ctx\.kunlun\.spiritsDecorate = \(rows\) =>/);
+    expect(p).toMatch(/ctx\.kunlun\.spiritsDecorate = null/); // bag.custom 对称退订
+    expect(read('src/kunlun/spirits.js')).toMatch(
+      /return ctx\.kunlun\.spiritsDecorate \? ctx\.kunlun\.spiritsDecorate\(rows\) : rows/
+    );
+  });
+
+  it('4 个合法共写:hot捕获还原/GLB显式升级/世界切换/对话升级,各自配对不许被收掉', () => {
+    // onTick:ctx.js 建 + hot.js HMR 捕获包装,uninstallCaptures 必须还原
+    const h = read('src/hot.js');
+    expect(h).toMatch(/saved\.prevOnTick = prev/);
+    expect(h).toMatch(/ctx\.onTick = saved\.prevOnTick/);
+    // scene.avatar:player 程序化小人(默认) + kunlun/avatar GLB 显式升级(window.__useGlbAvatar)
+    const av = read('src/kunlun/avatar.js');
+    expect(av).toMatch(/const USE_GLB_BY_DEFAULT = false/);
+    expect(av).toMatch(/window\.__useGlbAvatar = function/);
+    // scene.s:scene.js 首建 + scene-manager.syncCtx 世界切换换引用(46 处读者的唯一渲染入口)
+    expect(read('src/core/scene-manager.js')).toMatch(/ctx\.scene\.s = world\.scene/);
+    // ui.kunlunSpeak:audio-manager 基础实现 + gameshell 对话升级,dispose 必须还原
+    const gs = read('src/core/gameshell-system.js');
+    expect(gs).toMatch(/prevKunlunSpeak = ctx\.ui\.kunlunSpeak/);
+    expect(gs).toMatch(/if \(prevKunlunSpeak\) ctx\.ui\.kunlunSpeak = prevKunlunSpeak/);
+  });
+});
+
+// I2 实机踩到的真坑:ctx.<域> 是 Object.freeze 的白名单代理,新属性不登记就静默失败
+// (planets 加载报 "Cannot add property spiritsDecorate, object is not extensible",
+//  整个星球世界加载失败 ⇒ FPS=0)。登记册能扫出写点,但扫不出"白名单没登记"——这条补上。
+describe('批次6-9 冻结命名空间:登记册里的域属性必须在白名单内(I2)', () => {
+  const NS = {
+    kunlun: 'src/ctx-kunlun.js',
+    scene: 'src/ctx-scene.js',
+    player: 'src/ctx-player.js',
+    media: 'src/ctx-media.js',
+    ui: 'src/ctx-ui.js',
+    gallery: 'src/ctx-gallery.js',
+    mode: 'src/ctx-mode.js',
+  };
+
+  it('每个已冻结域的登记属性都在对应白名单里(漏登记=运行时静默失败)', () => {
+    const { scan: scanCtx } = require('../../scripts/admin/ctx-registry.cjs');
+    const rows = scanCtx();
+    const missing = [];
+    for (const [domain, file] of Object.entries(NS)) {
+      const src = read(file);
+      if (!/Object\.freeze\(proxy\)/.test(src)) continue; // 只查真冻结的域
+      // 白名单条目形如 'propName', (可带行尾注释)
+      // 白名单条目可能独占行,也可能紧凑排在 properties 首行(ctx-mode.js)——只钉语义不钉排版
+      const allow = new Set([...src.matchAll(/'([A-Za-z_$][\w$]*)'\s*,/g)].map((m) => m[1]));
+      for (const r of rows) {
+        if (!r.key.startsWith(domain + '.')) continue;
+        const prop = r.key.slice(domain.length + 1);
+        if (prop.includes('.')) continue; // 更深层不属本白名单
+        if (!allow.has(prop)) missing.push(`${r.key} ← ${r.writers.join(',')} (${file} 未登记)`);
+      }
+    }
+    expect(missing).toEqual([]);
+  });
+
+  it('spiritsDecorate 已登记(I2 新增装饰器的白名单钉子)', () => {
+    expect(read('src/ctx-kunlun.js')).toMatch(/'spiritsDecorate',/);
+  });
+});
+
+// R6(2026-11-18 第六轮审计):三项前端修复钉死——SM tick 防双份、video-wall 退订配对、
+// Walking→Gliding 与物理权威三条件对齐。判据钉语义不钉排版(H2 教训)。
+describe('批次6-10 R6修复:SM tick收编/订阅退订/双轨语义对齐', () => {
+  it('main.js SM tick 接住 unregister,teardown 摘除,重装配防双份', () => {
+    const m = read('src/main.js');
+    expect(m).toMatch(/_unregisterSmTick\s*=\s*ctx\.onTick/);
+    // teardown 里必须摘(与 rootTick 同纪律)
+    expect(m).toMatch(/if \(_unregisterSmTick\)\s*\{\s*_unregisterSmTick\(\)/);
+    // 装配前摘旧的
+    expect(m).toMatch(/if \(_unregisterSmTick\) _unregisterSmTick\(\);/);
+    expect(m).toMatch(/smTick: !!_unregisterSmTick/);
+  });
+
+  it('video-wall onMediaChanged 接住 off 挂世界退订注册表(E2 收尽)', () => {
+    const v = read('src/scene/media/video-wall.js');
+    expect(v).toMatch(/const offVideoWallMedia = onMediaChanged/);
+    expect(v).toMatch(/window\.__onWorldTeardown\(offVideoWallMedia\)/);
+  });
+
+  it('Walking→Gliding 三条件与 player-physics 逐字对齐(jumpHold 门槛不许再丢)', () => {
+    const sm = read('src/player/states/PlayerStates.js');
+    const phys = read('src/scene/player-physics.js');
+    // 物理权威:空中+按住+有余量
+    expect(phys).toMatch(/!s\.onGround && input\.jumpHold && s\.glideEnergy > 0/);
+    // 状态机 Walking 分支必须同三条件(原缺 jumpHold ⇒ 无按键坠崖单帧动画抖动)
+    expect(sm).toMatch(/!pl\.onGround && pl\.glideEnergy > 0 && ctx\.player\.jumpHold/);
+    // Airborne 分支本来就带 jumpHold,保持
+    expect(sm).toMatch(/if \(ctx\.player\.jumpHold\)/);
   });
 });

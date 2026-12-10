@@ -1,6 +1,6 @@
 /**
  * dream-gallery 核心类型声明
- * 基于 src/ctx.js, src/engine.js, src/loop.js, src/events.js 的 JSDoc + 运行时分析
+ * 基于 src/ctx.js, src/engine.js, src/loop-manager.js, src/events.js 的 JSDoc + 运行时分析
  */
 
 import type {
@@ -356,17 +356,17 @@ export interface MediaNamespace {
   startVidSeq: () => void;
   /** 播放第 i 条画廊音轨 ← src/scene/media/gallery-audio.js:83 */
   playGalleryAudio: (i: number) => Promise<void>;
-  /** 当前(或补间中)的日照小时 ← src/scene/time-shift.js:32,38 */
-  dayTimeSource: () => number;
+  /** 当前(或补间中)的日照小时。单一 owner=src/scene/time-shift.js(shiftDayTo/lockDayAt/releaseDay);
+   *  null=放回自动循环(releaseDay 写入),其他模块只读、要锁时经 owner 接口(2026-11-17 C8 收编) */
+  dayTimeSource: (() => number) | null;
 }
 
 export interface GalleryNamespace {
   paintGroups: Group[];
   onC3D: (intersection: Intersection) => void;
   zoomOut: () => void;
-  /** 画框飞入放大 ← src/gallery/painting-zoom.js:20(挂点 paintings.js:657) */
-  zoomIn: (cg: Group) => void;
-  zG: Group | null;
+  // L2(2026-11-20):zoomIn 与 zG 已退场。前者全仓无消费者(死挂载),
+  // 后者收进 src/gallery/painting-zoom.js 私有,只经 currentZoom()/isZoomed() 外泄。
   /**
    * 挂一幅画并返回那个画框 Group。**唯一写入方 `src/gallery/paintings.js:309`,三个参数**:
    * `(mU 路径, caption 配文, aura 气质归类或 null)`;返回 `hangOn()`/`takeoverEmpty()` 建出的 `Group`
@@ -532,6 +532,13 @@ export interface KunlunNamespace {
    * 而包装方 `planets.js:861` 报 TS2322 —— 数组形状连"能不能调用"都答错了。
    */
   spiritsState: () => SpiritItem[];
+  /**
+   * I2(2026-11-18)星球版罗盘装饰器 —— 唯一写入方 `src/kunlun/planets.js`
+   * `(rows) => decorateSpiritsState(rows, PLANETS, chapter)`;由 spirits.js 的 spiritsState
+   * 读时咨询(未加载/已卸载 ⇒ null,回落沙漠版)。取代原先 planets 捕获 prev 覆写
+   * spiritsState 的第二写方(热替会叠链)。形状取自真实赋值点,不是猜的。
+   */
+  spiritsDecorate: ((rows: SpiritItem[]) => SpiritItem[]) | null;
   checkSkyMs: () => void;
   fadeTeleport: (target: Vector3, yaw: number) => void;
   rebuildEternalPicks: () => void;
@@ -651,6 +658,8 @@ export interface UINamespace {
   } | null;
   chapterMap: { open: () => void } | null;
   starMap: { open: () => void; close: () => void; isOpen: () => boolean } | null;
+  /** 星之旅程四幕放映(DOM 全屏 iframe)。写入方 `src/ui/voyage-scenes.js` init。 */
+  voyageScenes: { open: () => void; openAct: (i: number) => void; close: () => void } | null;
   /** 温柔度面板(DOM 弹窗)。写入方 `src/gate/quiz.js` 末尾那个 `ctx.ui.gentleTest = {…}`,
    *  成员集合由 `src/__tests__/gentle-panel-wiring.test.js` 拿源码比对,不靠这里抄一遍。 */
   gentleTest: { open: () => void; close: () => void; isOpen: () => boolean } | null;
@@ -775,8 +784,6 @@ export type InputManager = import('../src/engine.js').InputManager;
 
 export type GamePhase = 'input' | 'update' | 'render' | 'ui';
 
-export type GameLoop = import('../src/loop.js').GameLoop;
-
 // ===================== 事件总线 =====================
 
 export type EventBus = import('../src/event-bus.js').EventBus;
@@ -797,10 +804,9 @@ declare global {
 // ===================== 主上下文 =====================
 
 export interface GalleryCtx {
-  // 帧循环
+  // 帧循环(2026-11-20 L1:timeScale 已收回 LoopManager 私有,ctx.loop 退场)
   tickers: Array<(dt: number) => void>;
   onTick: (fn: (dt: number) => void) => () => void;
-  loop: GameLoop;
 
   // 引擎
   ent: EntityRegistry;
