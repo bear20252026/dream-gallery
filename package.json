@@ -66,7 +66,7 @@
     "@gltf-transform/extensions": "^4.4.2",
     "@gltf-transform/functions": "^4.4.2",
     "@types/three": "^0.187.0",
-    "@vitest/coverage-v8": "4.1.12",
+    "@vitest/coverage-v8": "5.1.2",
     "dependency-cruiser": "^18.9.1",
     "esbuild": "^0.28.1",
     "eslint": "10.16.0",
@@ -79,7 +79,7 @@
     "terser": "^5.51.4",
     "typescript": "^7.0.2",
     "vite": "8.4.2",
-    "vitest": "4.1.12"
+    "vitest": "5.1.2"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",
